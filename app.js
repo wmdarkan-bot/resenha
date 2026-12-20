@@ -1,0 +1,843 @@
+// Resenha — cliente: chat, voz (WebRTC em malha) e compartilhamento de tela.
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const socket = io({ autoConnect: false });
+
+  // ---------- Estado ----------
+  let myId = null, roomName = null, myName = null, joined = false;
+  let iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+  const users = new Map();          // id -> usuário público
+  const peers = new Map();          // id -> { pc, polite, makingOffer, ignoreOffer, mic: [], screen: [] }
+  const remoteStreams = new Map();  // peerId -> Map(streamId -> MediaStream)
+  const mediaEls = new Map();       // streamId -> elemento (audio ou tile)
+  const volumes = new Map();        // peerId -> volume 0..1
+  let micStream = null, screenStream = null;
+  let inVoice = false, muted = false, deafened = false;
+  let audioCtx = null;
+  const analysers = new Map();      // chave (peerId ou "me") -> { an, data, src, streamId }
+  const speaking = new Set();
+  const openVolume = new Set();
+
+  // ---------- Utilidades ----------
+  const toastEl = $("toast");
+  let toastTimer;
+  function toast(text, ms = 2600) {
+    toastEl.textContent = text;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), ms);
+  }
+  const svg = (id, cls) => `<svg${cls ? ` class="${cls}"` : ""}><use href="#${id}"/></svg>`;
+  const initial = (name) => (name || "?").trim().charAt(0).toUpperCase();
+  const fmtTime = (ts) => new Date(ts).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  function avatarEl(user, size) {
+    const a = document.createElement("span");
+    a.className = "avatar";
+    a.dataset.uid = user.id || user.uid || "";
+    a.style.background = user.color || "#888";
+    a.textContent = initial(user.name);
+    if (size) { a.style.width = a.style.height = size + "px"; }
+    if (speaking.has(a.dataset.uid)) a.classList.add("speaking");
+    return a;
+  }
+
+  // ---------- Entrada ----------
+  const params = new URLSearchParams(location.search);
+  $("roomInput").value = params.get("sala") || "";
+  try { $("nameInput").value = localStorage.getItem("resenha-nome") || ""; } catch {}
+  if (!$("roomInput").value) $("roomInput").value = "sala-" + Math.random().toString(36).slice(2, 7);
+  ($("nameInput").value ? $("roomInput") : $("nameInput")).focus();
+
+  $("joinForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    myName = $("nameInput").value.trim();
+    roomName = $("roomInput").value.trim();
+    if (!myName || !roomName) return;
+    try { localStorage.setItem("resenha-nome", myName); } catch {}
+    $("joinError").textContent = "";
+    try {
+      const cfg = await fetch("/config").then((r) => r.json());
+      if (cfg?.iceServers?.length) iceServers = cfg.iceServers;
+    } catch {}
+    socket.connect();
+  });
+
+  // Mesmo formato de nome de sala que o servidor usa.
+  const cleanRoom = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  const tokenKey = () => "resenha-acesso-" + cleanRoom(roomName);
+  const getToken = () => { try { return localStorage.getItem(tokenKey()); } catch { return null; } };
+  const setToken = (t) => { try { t ? localStorage.setItem(tokenKey(), t) : localStorage.removeItem(tokenKey()); } catch {} };
+
+  function showLobby(error) {
+    $("app").hidden = true;
+    $("lobby").hidden = false;
+    $("waitBox").hidden = true;
+    $("joinFields").hidden = false;
+    $("joinError").textContent = error || "";
+  }
+  function showWaiting() {
+    $("joinFields").hidden = true;
+    $("waitBox").hidden = false;
+    $("waitRoom").textContent = cleanRoom(roomName);
+  }
+  $("cancelWait").addEventListener("click", () => {
+    socket.emit("cancel-wait");
+    socket.disconnect();
+    showLobby();
+  });
+
+  socket.on("connect", () => {
+    if (!myName) return;
+    // Primeira entrada ou reconexão: (re)entra na sala.
+    for (const id of [...peers.keys()]) closePeer(id);
+    socket.emit("join", { room: roomName, name: myName, token: getToken() }, (res) => {
+      if (!res || res.error) {
+        socket.disconnect();
+        if (joined) { leaveRoomLocally(); }
+        showLobby(res?.error || "Não foi possível entrar.");
+        return;
+      }
+      if (res.waiting) { showWaiting(); return; }
+      onJoined(res);
+    });
+  });
+  socket.on("admitted", onJoined);
+  socket.on("denied", (why) => {
+    socket.disconnect();
+    showLobby(why || "Sua entrada não foi liberada.");
+  });
+  socket.on("kicked", () => {
+    setToken(null);
+    socket.disconnect();
+    leaveRoomLocally();
+    showLobby("Você foi removido(a) da sala pelo dono.");
+  });
+  socket.on("disconnect", (reason) => {
+    if (joined && reason !== "io client disconnect" && reason !== "io server disconnect") toast("Conexão perdida… tentando reconectar", 4000);
+  });
+
+  function onJoined(res) {
+    const wasJoined = joined;
+    joined = true;
+    myId = res.me.id;
+    roomName = res.room;
+    setToken(res.token);
+    setUsers(res.users);
+    if (!wasJoined) {
+      showApp();
+      $("messages").innerHTML = "";
+      lastMsg = null;
+      res.history.forEach(addMessage);
+    } else {
+      toast("Reconectado");
+    }
+    for (const u of res.users) if (u.id !== myId) getPeer(u.id);
+    if (inVoice) sendState();
+  }
+
+  // Sai da sala só deste lado (depois de ser removido ou se a sala recusar a volta).
+  function leaveRoomLocally() {
+    if (inVoice) leaveVoice();
+    for (const id of [...peers.keys()]) closePeer(id);
+    remoteStreams.clear();
+    users.clear();
+    renderMedia();
+    renderKnocks([]);
+    joined = false;
+  }
+
+  // ---------- Porteiro: pedidos para entrar (só o dono vê) ----------
+  socket.on("knocks", renderKnocks);
+  let knownKnocks = new Set();
+  function renderKnocks(list) {
+    const box = $("knocks");
+    box.innerHTML = "";
+    const ids = new Set(list.map((k) => k.id));
+    if (list.some((k) => !knownKnocks.has(k.id))) {
+      toast("Tem gente querendo entrar na sala");
+      beep();
+    }
+    knownKnocks = ids;
+    for (const k of list) {
+      const card = document.createElement("div");
+      card.className = "knock";
+      const txt = document.createElement("p");
+      const b = document.createElement("strong");
+      b.textContent = k.name;
+      txt.append(b, " quer entrar na sala");
+      const row = document.createElement("div");
+      row.className = "knock-row";
+      const no = document.createElement("button");
+      no.textContent = "Recusar";
+      no.addEventListener("click", () => socket.emit("answer", { id: k.id, allow: false }));
+      const yes = document.createElement("button");
+      yes.className = "primary";
+      yes.textContent = "Permitir";
+      yes.addEventListener("click", () => socket.emit("answer", { id: k.id, allow: true }));
+      row.append(no, yes);
+      card.append(txt, row);
+      box.append(card);
+    }
+  }
+  function beep() {
+    const ctx = ensureCtx();
+    if (!ctx) return;
+    try {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = 880; g.gain.value = 0.08;
+      o.connect(g); g.connect(ctx.destination);
+      o.start(); o.stop(ctx.currentTime + 0.15);
+    } catch {}
+  }
+
+  function showApp() {
+    $("lobby").hidden = true;
+    $("app").hidden = false;
+    $("roomTitle").textContent = roomName;
+    $("topTitle").textContent = "# " + roomName;
+    document.title = roomName + " · Resenha";
+    history.replaceState(null, "", location.pathname + "?sala=" + encodeURIComponent(roomName));
+    $("meName").textContent = myName;
+    const me = users.get(myId);
+    if (me) $("meDot").replaceWith(Object.assign(avatarEl(me), { id: "meDot" }));
+    $("chatInput").focus();
+  }
+
+  // ---------- Usuários ----------
+  function setUsers(list) {
+    users.clear();
+    for (const u of list) users.set(u.id, u);
+    renderMembers();
+    syncAllPeers();
+    renderMedia();
+  }
+  socket.on("users", setUsers);
+  socket.on("peer-joined", (u) => { getPeer(u.id); });
+  socket.on("peer-left", (id) => {
+    closePeer(id);
+    remoteStreams.delete(id);
+    renderMedia();
+  });
+
+  function renderMembers() {
+    const all = [...users.values()];
+    const voice = all.filter((u) => u.inVoice);
+    const chat = all.filter((u) => !u.inVoice);
+    $("voiceCount").textContent = voice.length ? `— ${voice.length}` : "";
+    $("chatCount").textContent = chat.length ? `— ${chat.length}` : "";
+    fillList($("voiceList"), voice, true);
+    fillList($("chatList"), chat, false);
+  }
+  function fillList(ul, list, isVoice) {
+    ul.innerHTML = "";
+    if (!list.length) {
+      const li = document.createElement("li");
+      li.className = "muted small";
+      li.textContent = isVoice ? "Ninguém na voz ainda" : "—";
+      ul.append(li);
+      return;
+    }
+    for (const u of list) {
+      const li = document.createElement("li");
+      li.append(avatarEl(u));
+      const nm = document.createElement("span");
+      nm.className = "nm";
+      nm.textContent = u.name + (u.id === myId ? " (você)" : "");
+      li.append(nm);
+      if (u.isHost) {
+        const crown = document.createElement("span");
+        crown.className = "crown";
+        crown.title = "Dono da sala";
+        crown.innerHTML = svg("i-crown");
+        li.append(crown);
+      }
+      if (u.sharing) {
+        const live = document.createElement("span");
+        live.className = "live";
+        live.textContent = "AO VIVO";
+        li.append(live);
+      }
+      const icons = document.createElement("span");
+      icons.className = "icons";
+      if (u.muted || u.deafened) icons.insertAdjacentHTML("beforeend", svg("i-mic-off", "off"));
+      if (u.deafened) icons.insertAdjacentHTML("beforeend", svg("i-head-off", "off"));
+      li.append(icons);
+      // O dono pode remover alguém (clique duas vezes para confirmar).
+      if (users.get(myId)?.isHost && u.id !== myId) {
+        const kick = document.createElement("button");
+        kick.className = "kick";
+        kick.textContent = "Remover";
+        kick.title = "Remover " + u.name + " da sala";
+        kick.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (kick.dataset.armed) { socket.emit("kick", u.id); return; }
+          kick.dataset.armed = "1";
+          kick.textContent = "Confirmar?";
+          setTimeout(() => { if (kick.isConnected) { delete kick.dataset.armed; kick.textContent = "Remover"; } }, 3000);
+        });
+        li.append(kick);
+      }
+      // Volume individual (clique no nome de quem está na voz).
+      if (isVoice && u.id !== myId && inVoice) {
+        li.style.cursor = "pointer";
+        li.title = "Clique para ajustar o volume";
+        li.addEventListener("click", (e) => {
+          if (e.target.tagName === "INPUT") return;
+          openVolume.has(u.id) ? openVolume.delete(u.id) : openVolume.add(u.id);
+          renderMembers();
+        });
+        if (openVolume.has(u.id)) {
+          li.classList.add("has-vol");
+          const r = document.createElement("input");
+          r.type = "range"; r.min = "0"; r.max = "200"; r.className = "vol";
+          r.value = String(Math.round((volumes.get(u.id) ?? 1) * 100));
+          r.setAttribute("aria-label", "Volume de " + u.name);
+          r.addEventListener("input", () => { volumes.set(u.id, r.value / 100); applyVolumes(); });
+          li.append(r);
+        }
+      }
+      ul.append(li);
+    }
+  }
+
+  // ---------- Chat ----------
+  let lastMsg = null;
+  socket.on("message", addMessage);
+
+  function addMessage(m) {
+    const list = $("messages");
+    const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 120;
+    const li = document.createElement("li");
+    if (m.system) {
+      li.className = "msg sys";
+      li.textContent = `${m.text} · ${fmtTime(m.ts)}`;
+      lastMsg = null;
+    } else {
+      const cont = lastMsg && lastMsg.uid === m.uid && m.ts - lastMsg.ts < 5 * 60e3;
+      li.className = "msg" + (cont ? " cont" : "");
+      li.append(avatarEl({ id: m.uid, name: m.name, color: m.color }, 36));
+      const head = document.createElement("div");
+      head.className = "head";
+      const who = document.createElement("span");
+      who.className = "who"; who.style.color = m.color; who.textContent = m.name;
+      const time = document.createElement("span");
+      time.className = "time"; time.textContent = fmtTime(m.ts);
+      head.append(who, time);
+      const body = document.createElement("div");
+      body.className = "body";
+      const urls = linkify(m.text, body);
+      li.append(head, body);
+      const wrap = document.createElement("div");
+      wrap.style.gridColumn = "2";
+      let n = 0;
+      for (const u of urls) {
+        const em = embedFor(u);
+        if (em) { wrap.append(em); if (++n >= 2) break; }
+      }
+      if (n) li.append(wrap);
+      lastMsg = m;
+    }
+    list.append(li);
+    while (list.children.length > 400) list.firstElementChild.remove();
+    if (nearBottom || m.uid === myId) list.scrollTop = list.scrollHeight;
+  }
+
+  const URL_RE = /(https?:\/\/[^\s<>"']+)/g;
+  function linkify(text, el) {
+    const urls = [];
+    let last = 0;
+    for (const match of text.matchAll(URL_RE)) {
+      let url = match[0].replace(/[),.!?;:]+$/, "");
+      el.append(document.createTextNode(text.slice(last, match.index)));
+      const a = document.createElement("a");
+      a.href = url; a.textContent = url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      el.append(a);
+      urls.push(url);
+      last = match.index + url.length;
+    }
+    el.append(document.createTextNode(text.slice(last)));
+    return urls;
+  }
+
+  function parseTime(t) {
+    if (!t) return 0;
+    if (/^\d+$/.test(t)) return +t;
+    const m = t.match(/(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/);
+    return m ? (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0) : 0;
+  }
+  function frame(src) {
+    const d = document.createElement("div");
+    d.className = "embed";
+    const f = document.createElement("iframe");
+    f.src = src;
+    f.loading = "lazy";
+    f.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
+    f.referrerPolicy = "strict-origin-when-cross-origin";
+    d.append(f);
+    return d;
+  }
+  function embedFor(raw) {
+    let u;
+    try { u = new URL(raw); } catch { return null; }
+    const host = u.hostname.replace(/^www\.|^m\./, "");
+    const parts = u.pathname.split("/").filter(Boolean);
+    const okId = (s) => s && /^[\w-]+$/.test(s);
+    // YouTube
+    let yt = null;
+    if (host === "youtu.be") yt = parts[0];
+    else if (host === "youtube.com" || host === "music.youtube.com") {
+      if (parts[0] === "watch") yt = u.searchParams.get("v");
+      else if (["shorts", "live", "embed"].includes(parts[0])) yt = parts[1];
+    }
+    if (okId(yt)) {
+      const start = parseTime(u.searchParams.get("t") || u.searchParams.get("start"));
+      return frame(`https://www.youtube-nocookie.com/embed/${yt}${start ? "?start=" + start : ""}`);
+    }
+    // Twitch
+    const parent = encodeURIComponent(location.hostname);
+    if (host === "clips.twitch.tv" && okId(parts[0])) return frame(`https://clips.twitch.tv/embed?clip=${parts[0]}&parent=${parent}`);
+    if (host === "twitch.tv") {
+      if (parts[1] === "clip" && okId(parts[2])) return frame(`https://clips.twitch.tv/embed?clip=${parts[2]}&parent=${parent}`);
+      if (parts[0] === "videos" && /^\d+$/.test(parts[1] || "")) return frame(`https://player.twitch.tv/?video=${parts[1]}&parent=${parent}&autoplay=false`);
+      if (parts.length === 1 && okId(parts[0])) return frame(`https://player.twitch.tv/?channel=${parts[0]}&parent=${parent}&autoplay=false`);
+    }
+    // Vimeo e Streamable
+    if (host === "vimeo.com" && /^\d+$/.test(parts[0] || "")) return frame(`https://player.vimeo.com/video/${parts[0]}`);
+    if (host === "streamable.com" && okId(parts[0])) return frame(`https://streamable.com/e/${parts[0]}`);
+    // Arquivos diretos
+    const ext = (u.pathname.split(".").pop() || "").toLowerCase();
+    if (["mp4", "webm", "mov", "m4v", "ogv"].includes(ext)) {
+      const d = document.createElement("div"); d.className = "embed";
+      const v = document.createElement("video");
+      v.src = u.href; v.controls = true; v.preload = "metadata"; v.playsInline = true;
+      d.append(v); return d;
+    }
+    if (["png", "jpg", "jpeg", "gif", "webp"].includes(ext)) {
+      const d = document.createElement("div"); d.className = "embed";
+      d.style.background = "transparent";
+      const img = document.createElement("img");
+      img.src = u.href; img.loading = "lazy"; img.alt = "Imagem enviada no chat";
+      d.append(img); return d;
+    }
+    return null;
+  }
+
+  const input = $("chatInput");
+  $("chatForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text) return;
+    socket.emit("chat", text);
+    input.value = "";
+    autosize();
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      $("chatForm").requestSubmit();
+    }
+  });
+  let lastTyping = 0;
+  input.addEventListener("input", () => {
+    autosize();
+    if (Date.now() - lastTyping > 2500 && input.value.trim()) {
+      lastTyping = Date.now();
+      socket.emit("typing");
+    }
+  });
+  function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 140) + "px"; }
+
+  const typers = new Map();
+  socket.on("typing", ({ id, name }) => {
+    clearTimeout(typers.get(id)?.t);
+    typers.set(id, { name, t: setTimeout(() => { typers.delete(id); renderTyping(); }, 3500) });
+    renderTyping();
+  });
+  socket.on("message", (m) => { if (m.uid && typers.has(m.uid)) { clearTimeout(typers.get(m.uid).t); typers.delete(m.uid); renderTyping(); } });
+  function renderTyping() {
+    const names = [...typers.values()].map((t) => t.name);
+    $("typing").textContent = !names.length ? "" :
+      names.length === 1 ? `${names[0]} está digitando…` :
+      names.length < 4 ? `${names.join(", ")} estão digitando…` : "Várias pessoas estão digitando…";
+  }
+
+  $("inviteBtn").addEventListener("click", async () => {
+    const link = location.origin + location.pathname + "?sala=" + encodeURIComponent(roomName);
+    try { await navigator.clipboard.writeText(link); toast("Link copiado! Manda pros amigos."); }
+    catch { toast(link, 8000); }
+  });
+  $("menuBtn").addEventListener("click", () => $("app").classList.toggle("menu-open"));
+  $("main").addEventListener("click", (e) => { if (!e.target.closest("#menuBtn")) $("app").classList.remove("menu-open"); });
+
+  // ---------- WebRTC (negociação "perfeita") ----------
+  function getPeer(id) {
+    if (id === myId) return null;
+    if (peers.has(id)) return peers.get(id);
+    const pc = new RTCPeerConnection({ iceServers });
+    const p = { pc, polite: myId > id, makingOffer: false, ignoreOffer: false, mic: [], screen: [] };
+    peers.set(id, p);
+
+    pc.onnegotiationneeded = async () => {
+      try {
+        p.makingOffer = true;
+        await pc.setLocalDescription();
+        socket.emit("signal", { to: id, description: pc.localDescription });
+      } catch (err) { console.error(err); }
+      finally { p.makingOffer = false; }
+    };
+    pc.onicecandidate = ({ candidate }) => { if (candidate) socket.emit("signal", { to: id, candidate }); };
+    pc.ontrack = ({ track, streams }) => {
+      const stream = streams[0] || new MediaStream([track]);
+      if (!remoteStreams.has(id)) remoteStreams.set(id, new Map());
+      remoteStreams.get(id).set(stream.id, stream);
+      stream.onremovetrack = () => {
+        if (!stream.getTracks().length) remoteStreams.get(id)?.delete(stream.id);
+        renderMedia();
+      };
+      track.onunmute = renderMedia;
+      renderMedia();
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed") pc.restartIce();
+    };
+    syncPeer(id);
+    return p;
+  }
+
+  socket.on("signal", async ({ from, description, candidate }) => {
+    const p = getPeer(from);
+    if (!p) return;
+    const pc = p.pc;
+    try {
+      if (description) {
+        const collision = description.type === "offer" && (p.makingOffer || pc.signalingState !== "stable");
+        p.ignoreOffer = !p.polite && collision;
+        if (p.ignoreOffer) return;
+        await pc.setRemoteDescription(description);
+        if (description.type === "offer") {
+          await pc.setLocalDescription();
+          socket.emit("signal", { to: from, description: pc.localDescription });
+        }
+      } else if (candidate) {
+        try { await pc.addIceCandidate(candidate); }
+        catch (err) { if (!p.ignoreOffer) throw err; }
+      }
+    } catch (err) { console.error("sinalização", err); }
+  });
+
+  function closePeer(id) {
+    const p = peers.get(id);
+    if (!p) return;
+    p.pc.close();
+    peers.delete(id);
+  }
+
+  // Garante que cada conexão envia o que deve: microfone só para quem está na voz,
+  // tela para todos da sala.
+  function syncPeer(id) {
+    const p = peers.get(id);
+    if (!p || p.pc.signalingState === "closed") return;
+    const u = users.get(id);
+    const wantMic = !!(micStream && inVoice && u?.inVoice);
+    const wantScreen = !!screenStream;
+    if (wantMic && !p.mic.length) p.mic = micStream.getTracks().map((t) => p.pc.addTrack(t, micStream));
+    if (!wantMic && p.mic.length) { p.mic.forEach((s) => { try { p.pc.removeTrack(s); } catch {} }); p.mic = []; }
+    if (wantScreen && !p.screen.length) {
+      p.screen = screenStream.getTracks().map((t) => p.pc.addTrack(t, screenStream));
+      setTimeout(() => tuneScreenSenders(p), 1500);
+    }
+    if (!wantScreen && p.screen.length) { p.screen.forEach((s) => { try { p.pc.removeTrack(s); } catch {} }); p.screen = []; }
+  }
+  function syncAllPeers() { for (const id of peers.keys()) syncPeer(id); }
+
+  async function tuneScreenSenders(p) {
+    for (const s of p.screen) {
+      if (s.track?.kind !== "video") continue;
+      try {
+        const prm = s.getParameters();
+        if (!prm.encodings?.length) continue;
+        prm.encodings[0].maxBitrate = 4_500_000;
+        prm.encodings[0].maxFramerate = 60;
+        prm.degradationPreference = "maintain-framerate";
+        await s.setParameters(prm);
+      } catch {}
+    }
+  }
+
+  // ---------- Mídia recebida ----------
+  function renderMedia() {
+    const keep = new Set();
+    const stage = $("stage");
+    const sink = $("audioSink");
+
+    // Minha própria tela (prévia sem áudio)
+    if (screenStream) {
+      keep.add(screenStream.id);
+      ensureTile(screenStream, { id: myId, name: "Você" }, true);
+    }
+
+    for (const [peerId, streams] of remoteStreams) {
+      const u = users.get(peerId);
+      if (!u) continue;
+      for (const stream of streams.values()) {
+        const isScreen = stream.id === u.screenStreamId || stream.getVideoTracks().length > 0;
+        if (isScreen) {
+          if (!u.sharing || !stream.getVideoTracks().length) continue;
+          keep.add(stream.id);
+          ensureTile(stream, u, false);
+        } else {
+          keep.add(stream.id);
+          let a = mediaEls.get(stream.id);
+          if (!a) {
+            a = document.createElement("audio");
+            a.autoplay = true;
+            a.dataset.peer = peerId;
+            a.srcObject = stream;
+            sink.append(a);
+            mediaEls.set(stream.id, a);
+            a.play().catch(() => toast("Clique em qualquer lugar para liberar o áudio"));
+          }
+          watchSpeaking(peerId, stream);
+        }
+      }
+    }
+    for (const [sid, el] of mediaEls) {
+      if (!keep.has(sid)) {
+        el.remove();
+        mediaEls.delete(sid);
+        for (const [k, v] of analysers) if (v.streamId === sid) { try { v.src.disconnect(); } catch {} analysers.delete(k); }
+      }
+    }
+    applyVolumes();
+    stage.hidden = !stage.children.length;
+  }
+
+  function ensureTile(stream, user, isMine) {
+    let tile = mediaEls.get(stream.id);
+    if (tile) {
+      tile.querySelector(".label").textContent = isMine ? "Sua tela (prévia)" : `Tela de ${user.name}`;
+      return tile;
+    }
+    tile = document.createElement("div");
+    tile.className = "tile";
+    tile.dataset.peer = user.id;
+    tile.tabIndex = 0;
+    const v = document.createElement("video");
+    v.autoplay = true; v.playsInline = true; v.muted = isMine;
+    v.srcObject = stream;
+    const label = document.createElement("span");
+    label.className = "label";
+    label.textContent = isMine ? "Sua tela (prévia)" : `Tela de ${user.name}`;
+    const tools = document.createElement("div");
+    tools.className = "tools";
+    if (!isMine) {
+      const vol = document.createElement("input");
+      vol.type = "range"; vol.min = "0"; vol.max = "100"; vol.value = "100";
+      vol.title = "Volume do jogo";
+      vol.setAttribute("aria-label", "Volume da tela de " + user.name);
+      vol.addEventListener("input", () => { v.volume = vol.value / 100; v.muted = vol.value === "0"; });
+      tools.append(vol);
+    }
+    const fs = document.createElement("button");
+    fs.innerHTML = svg("i-expand");
+    fs.title = "Tela cheia";
+    fs.addEventListener("click", () => {
+      Promise.resolve(document.fullscreenElement ? document.exitFullscreen() : tile.requestFullscreen?.()).catch(() => {});
+    });
+    tools.append(fs);
+    tile.append(v, label, tools);
+    tile.addEventListener("dblclick", () => fs.click());
+    v.play().catch(() => {
+      v.muted = true;
+      v.play().catch(() => {});
+      const b = document.createElement("button");
+      b.className = "unmute";
+      b.innerHTML = svg("i-vol") + "Ativar som";
+      b.addEventListener("click", () => { v.muted = false; v.play(); b.remove(); });
+      tile.append(b);
+    });
+    $("stage").append(tile);
+    mediaEls.set(stream.id, tile);
+    return tile;
+  }
+
+  function applyVolumes() {
+    for (const el of mediaEls.values()) {
+      if (el.tagName !== "AUDIO") continue;
+      const vol = volumes.get(el.dataset.peer) ?? 1;
+      el.muted = !inVoice || deafened || vol === 0;
+      el.volume = Math.min(1, vol);
+    }
+  }
+  document.addEventListener("click", () => {
+    for (const el of mediaEls.values()) if (el.tagName === "AUDIO" && el.paused) el.play().catch(() => {});
+  });
+
+  // ---------- Indicador de quem está falando ----------
+  function ensureCtx() {
+    if (!audioCtx) {
+      try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return null; }
+    }
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    return audioCtx;
+  }
+  function watchSpeaking(key, stream) {
+    const cur = analysers.get(key);
+    if (cur && cur.streamId === stream.id) return;
+    if (cur) { try { cur.src.disconnect(); } catch {} }
+    const ctx = ensureCtx();
+    if (!ctx || !stream.getAudioTracks().length) return;
+    try {
+      const src = ctx.createMediaStreamSource(stream);
+      const an = ctx.createAnalyser();
+      an.fftSize = 512;
+      src.connect(an);
+      analysers.set(key, { an, src, data: new Uint8Array(an.fftSize), streamId: stream.id });
+    } catch {}
+  }
+  setInterval(() => {
+    let changed = false;
+    for (const [key, { an, data }] of analysers) {
+      an.getByteTimeDomainData(data);
+      let sum = 0;
+      for (const v of data) { const x = (v - 128) / 128; sum += x * x; }
+      const uid = key === "me" ? myId : key;
+      const u = users.get(uid);
+      const talking = Math.sqrt(sum / data.length) > 0.035 && !(u?.muted || u?.deafened) && !(key === "me" && muted);
+      if (talking !== speaking.has(uid)) { talking ? speaking.add(uid) : speaking.delete(uid); changed = true; }
+    }
+    if (changed) {
+      document.querySelectorAll(".avatar[data-uid]").forEach((a) => a.classList.toggle("speaking", speaking.has(a.dataset.uid)));
+    }
+  }, 100);
+
+  // ---------- Controles de voz ----------
+  function sendState() {
+    socket.emit("state", {
+      inVoice, muted, deafened,
+      sharing: !!screenStream,
+      micStreamId: micStream?.id || null,
+      screenStreamId: screenStream?.id || null,
+    });
+  }
+  function renderControls() {
+    $("joinVoiceBtn").hidden = inVoice;
+    $("voiceControls").hidden = !inVoice;
+    $("voiceStatus").hidden = !inVoice;
+    const mb = $("muteBtn"), db = $("deafBtn"), sb = $("shareBtn");
+    mb.classList.toggle("on", muted || deafened);
+    mb.innerHTML = svg(muted || deafened ? "i-mic-off" : "i-mic");
+    mb.title = muted ? "Desmutar (Ctrl+M)" : "Mutar microfone (Ctrl+M)";
+    db.classList.toggle("on", deafened);
+    db.innerHTML = svg(deafened ? "i-head-off" : "i-head");
+    db.title = deafened ? "Voltar a ouvir" : "Desligar o som de todos";
+    sb.classList.toggle("sharing", !!screenStream);
+    sb.title = screenStream ? "Parar de compartilhar" : "Compartilhar tela/jogo";
+  }
+
+  $("joinVoiceBtn").addEventListener("click", async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      toast("Seu navegador não liberou o microfone. Use HTTPS ou localhost.", 5000);
+      return;
+    }
+    ensureCtx();
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (err) {
+      toast("Não consegui acessar o microfone: " + (err.name === "NotAllowedError" ? "permissão negada." : err.message), 5000);
+      return;
+    }
+    inVoice = true;
+    micStream.getAudioTracks().forEach((t) => (t.enabled = !muted && !deafened));
+    watchSpeaking("me", micStream);
+    sendState();
+    renderControls();
+    syncAllPeers();
+    applyVolumes();
+    renderMembers();
+  });
+
+  function leaveVoice() {
+    stopShare(false);
+    micStream?.getTracks().forEach((t) => t.stop());
+    micStream = null;
+    const me = analysers.get("me");
+    if (me) { try { me.src.disconnect(); } catch {} analysers.delete("me"); }
+    inVoice = false;
+    syncAllPeers();
+    sendState();
+    renderControls();
+    applyVolumes();
+    renderMembers();
+  }
+  $("leaveVoiceBtn").addEventListener("click", leaveVoice);
+
+  function toggleMute() {
+    if (!inVoice) return;
+    if (deafened) { deafened = false; muted = false; }
+    else muted = !muted;
+    micStream?.getAudioTracks().forEach((t) => (t.enabled = !muted && !deafened));
+    sendState(); renderControls(); applyVolumes();
+  }
+  $("muteBtn").addEventListener("click", toggleMute);
+  $("deafBtn").addEventListener("click", () => {
+    deafened = !deafened;
+    micStream?.getAudioTracks().forEach((t) => (t.enabled = !muted && !deafened));
+    sendState(); renderControls(); applyVolumes();
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "m") { e.preventDefault(); toggleMute(); }
+  });
+
+  // ---------- Compartilhar tela ----------
+  $("shareBtn").addEventListener("click", async () => {
+    if (screenStream) { stopShare(true); return; }
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      toast("Compartilhar tela só funciona no computador (Chrome, Edge ou Firefox).", 5000);
+      return;
+    }
+    try {
+      screenStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 60, max: 60 }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        systemAudio: "include",
+        selfBrowserSurface: "exclude",
+      });
+    } catch (err) {
+      if (err.name !== "NotAllowedError") toast("Não foi possível compartilhar: " + err.message, 5000);
+      return;
+    }
+    const vt = screenStream.getVideoTracks()[0];
+    if (vt) {
+      try { vt.contentHint = "motion"; } catch {}
+      vt.addEventListener("ended", () => stopShare(true));
+    }
+    if (!screenStream.getAudioTracks().length) toast("Compartilhando sem o áudio do jogo. Para incluir, marque “compartilhar áudio” ao escolher.", 6000);
+    syncAllPeers();
+    sendState();
+    renderControls();
+    renderMedia();
+  });
+
+  function stopShare(notify) {
+    if (!screenStream) return;
+    screenStream.getTracks().forEach((t) => t.stop());
+    const id = screenStream.id;
+    screenStream = null;
+    const tile = mediaEls.get(id);
+    if (tile) { tile.remove(); mediaEls.delete(id); }
+    syncAllPeers();
+    if (notify) sendState();
+    renderControls();
+    renderMedia();
+  }
+
+  window.addEventListener("beforeunload", () => {
+    micStream?.getTracks().forEach((t) => t.stop());
+    screenStream?.getTracks().forEach((t) => t.stop());
+  });
+})();
