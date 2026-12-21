@@ -322,6 +322,22 @@
       const inCh = all.filter((u) => u.channel === ch.id);
       const sec = document.createElement("div");
       sec.className = "channel" + (ch.id === myChannel ? " active" : "");
+      // Soltar aqui alguém que o dono está arrastando move a pessoa para este canal.
+      sec.addEventListener("dragover", (e) => {
+        if (!e.dataTransfer.types.includes("text/x-resenha-user")) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        sec.classList.add("drop");
+      });
+      sec.addEventListener("dragleave", (e) => { if (!sec.contains(e.relatedTarget)) sec.classList.remove("drop"); });
+      sec.addEventListener("drop", (e) => {
+        const id = e.dataTransfer.getData("text/x-resenha-user");
+        sec.classList.remove("drop");
+        document.body.classList.remove("dragging-user");
+        if (!id) return;
+        e.preventDefault();
+        socket.emit("move", { id, channel: ch.id });
+      });
       const head = document.createElement("div");
       head.className = "ch-head";
       const btn = document.createElement("button");
@@ -378,6 +394,12 @@
     renderControls();
   }
   socket.on("channels", setChannels);
+  socket.on("moved", ({ channel, by }) => {
+    if (!inVoice) return;
+    const ch = channels.find((c) => c.id === channel);
+    joinChannel(channel);
+    toast(`${by} moveu você para ${ch ? ch.name : "outro canal"}`, 3500);
+  });
   socket.on("channel-closed", () => {
     if (inVoice) leaveVoice();
     toast("O canal em que você estava foi apagado pelo dono.", 4000);
@@ -443,6 +465,17 @@
       if (u.muted || u.deafened) icons.insertAdjacentHTML("beforeend", svg("i-mic-off", "off"));
       if (u.deafened) icons.insertAdjacentHTML("beforeend", svg("i-head-off", "off"));
       li.append(icons);
+      // Dono/administrador pode arrastar quem está na voz para outro canal.
+      if (isVoice && u.id !== myId && (amAdmin || users.get(myId)?.isHost)) {
+        li.draggable = true;
+        li.classList.add("can-drag");
+        li.addEventListener("dragstart", (e) => {
+          e.dataTransfer.setData("text/x-resenha-user", u.id);
+          e.dataTransfer.effectAllowed = "move";
+          document.body.classList.add("dragging-user");
+        });
+        li.addEventListener("dragend", () => document.body.classList.remove("dragging-user"));
+      }
       // Chamar a atenção dessa pessoa.
       if (u.id !== myId) {
         const nudge = document.createElement("button");

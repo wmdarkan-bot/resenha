@@ -227,6 +227,16 @@ io.on("connection", (socket) => {
     target.emit("admitted", admit(target, r, name, null));
   });
 
+  // Dono (ou administrador) arrasta quem está na voz para outro canal.
+  socket.on("move", ({ id, channel } = {}) => {
+    if (!isHost() && !socket.data.isAdmin) return;
+    const room = currentRoom();
+    const u = room?.users.get(id);
+    const ch = room?.channels.find((c) => c.id === channel);
+    if (!u || !ch || !u.channel || u.channel === ch.id) return;
+    io.to(id).emit("moved", { channel: ch.id, by: room.users.get(socket.id)?.name || "O dono" });
+  });
+
   // Dono remove alguém da sala (e cancela o acesso salvo dessa pessoa).
   socket.on("kick", (id) => {
     if (!isHost() || id === socket.id) return;

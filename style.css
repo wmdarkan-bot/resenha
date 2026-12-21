@@ -152,6 +152,11 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent); }
 .mention-opt { justify-content: flex-start; background: transparent; min-height: 34px; }
 .mention-opt.sel, .mention-opt:hover { background: var(--hover); }
 
+/* Arrastar pessoas entre canais */
+.members li.can-drag { cursor: grab !important; }
+body.dragging-user .channel { outline: 1px dashed var(--line); outline-offset: 2px; border-radius: 10px; }
+.channel.drop { outline: 2px dashed var(--accent) !important; background: #7cf2b014; }
+
 /* Escolha rápida do microfone */
 .mic-pick { display: flex; align-items: center; gap: 8px; color: var(--soft); }
 .mic-pick svg { width: 18px; height: 18px; flex: none; }
