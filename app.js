@@ -15,6 +15,20 @@
   let micStream = null, screenStream = null;
   let inVoice = false, muted = false, deafened = false;
   let myChannel = null, channels = [];
+  const boosts = new Map();         // streamId -> ganho acima de 100%
+  const myMsgs = new Set();         // ids das minhas mensagens
+  let loadingHistory = false;
+  let rawMic = null, micSrc = null, gateNode = null, gateReady = false;
+
+  // Preferências guardadas neste navegador.
+  const prefs = (() => { try { return JSON.parse(localStorage.getItem("resenha-prefs")) || {}; } catch { return {}; } })();
+  prefs.sens ??= 0;
+  prefs.sbVol ??= 70;
+  prefs.vols ??= {};
+  prefs.status ??= { mode: "online", text: "" };
+  const savePrefs = () => { try { localStorage.setItem("resenha-prefs", JSON.stringify(prefs)); } catch {} };
+  const dnd = () => prefs.status.mode === "dnd";
+  const thr = () => prefs.sens / 100 * 0.15;
   let audioCtx = null;
   const analysers = new Map();      // chave (peerId ou "me") -> { an, data, src, streamId }
   const speaking = new Set();
@@ -161,17 +175,21 @@
     roomName = res.room;
     setToken(res.token);
     channels = res.channels || [];
+    (res.mine || []).forEach((id) => myMsgs.add(id));
     setUsers(res.users);
     if (!wasJoined) {
       showApp();
       $("messages").innerHTML = "";
       lastMsg = null;
-      res.history.forEach(addMessage);
+      loadingHistory = true;
+      res.history.forEach((m) => addMessage(m));
+      loadingHistory = false;
     } else {
       toast("Reconectado");
     }
     for (const u of res.users) if (u.id !== myId) getPeer(u.id);
     if (inVoice) { if (channels.some((c) => c.id === myChannel)) sendState(); else leaveVoice(); }
+    else sendState();
   }
 
   // Sai da sala só deste lado (depois de ser removido ou se a sala recusar a volta).
@@ -234,7 +252,7 @@
     else if (down) chime([660, 440]);
   }
   function chime(freqs) {
-    if (deafened) return;
+    if (deafened || dnd()) return;
     const ctx = ensureCtx();
     if (!ctx) return;
     try {
@@ -272,6 +290,7 @@
     $("meName").textContent = myName;
     const me = users.get(myId);
     if (me) $("meDot").replaceWith(Object.assign(avatarEl(me), { id: "meDot" }));
+    renderMe();
     $("chatInput").focus();
   }
 
@@ -388,11 +407,23 @@
     }
     for (const u of list) {
       const li = document.createElement("li");
-      li.append(avatarEl(u));
+      const av = avatarEl(u);
+      if (u.status?.mode) av.dataset.st = u.status.mode;
+      li.append(av);
+      const info = document.createElement("span");
+      info.className = "info";
       const nm = document.createElement("span");
       nm.className = "nm";
       nm.textContent = u.name + (u.id === myId ? " (você)" : "");
-      li.append(nm);
+      info.append(nm);
+      const stText = u.status?.text || (u.status?.mode === "away" ? "Ausente" : u.status?.mode === "dnd" ? "Não perturbe" : "");
+      if (stText) {
+        const st = document.createElement("small");
+        st.className = "st";
+        st.textContent = stText;
+        info.append(st);
+      }
+      li.append(info);
       if (u.isHost) {
         const crown = document.createElement("span");
         crown.className = "crown";
@@ -442,20 +473,33 @@
       // Volume individual (clique no nome de quem está na voz).
       if (isVoice && u.id !== myId && inVoice && u.channel === myChannel) {
         li.style.cursor = "pointer";
-        li.title = "Clique para ajustar o volume";
-        li.addEventListener("click", (e) => {
+        li.title = "Clique (ou botão direito) para ajustar o volume de " + u.name;
+        const toggleVol = (e) => {
           if (e.target.tagName === "INPUT") return;
+          e.preventDefault();
           openVolume.has(u.id) ? openVolume.delete(u.id) : openVolume.add(u.id);
           renderMembers();
-        });
+        };
+        li.addEventListener("click", toggleVol);
+        li.addEventListener("contextmenu", toggleVol);
         if (openVolume.has(u.id)) {
           li.classList.add("has-vol");
           const r = document.createElement("input");
           r.type = "range"; r.min = "0"; r.max = "200"; r.className = "vol";
-          r.value = String(Math.round((volumes.get(u.id) ?? 1) * 100));
+          r.value = String(Math.round((volumes.get(u.id) ?? prefs.vols[u.name] ?? 1) * 100));
           r.setAttribute("aria-label", "Volume de " + u.name);
-          r.addEventListener("input", () => { volumes.set(u.id, r.value / 100); applyVolumes(); });
-          li.append(r);
+          const pct = document.createElement("span");
+          pct.className = "vol-pct";
+          pct.textContent = r.value + "%";
+          r.addEventListener("input", () => {
+            const v = r.value / 100;
+            volumes.set(u.id, v);
+            prefs.vols[u.name] = v; // lembra o volume desse amigo
+            savePrefs();
+            pct.textContent = r.value + "%";
+            applyVolumes();
+          });
+          li.append(r, pct);
         }
       }
       ul.append(li);
@@ -477,6 +521,9 @@
     } else {
       const cont = lastMsg && lastMsg.uid === m.uid && m.ts - lastMsg.ts < 5 * 60e3;
       li.className = "msg" + (cont ? " cont" : "");
+      li.dataset.id = m.id;
+      li._m = m;
+      if (m.uid === myId) myMsgs.add(m.id);
       li.append(avatarEl({ id: m.uid, name: m.name, color: m.color }, 36));
       const head = document.createElement("div");
       head.className = "head";
@@ -485,11 +532,7 @@
       const time = document.createElement("span");
       time.className = "time"; time.textContent = fmtTime(m.ts);
       head.append(who, time);
-      const body = document.createElement("div");
-      body.className = "body";
-      const urls = linkify(m.text || "", body);
       li.append(head);
-      if (m.text) li.append(body);
       if (typeof m.image === "string" && /^\/img\/[a-f0-9]+$/.test(m.image)) {
         const pic = document.createElement("button");
         pic.type = "button";
@@ -510,19 +553,153 @@
         pic.addEventListener("click", () => openViewer(m.image, img.alt));
         li.append(pic);
       }
-      const wrap = document.createElement("div");
-      wrap.style.gridColumn = "2";
-      let n = 0;
-      for (const u of urls) {
-        const em = embedFor(u);
-        if (em) { wrap.append(em); if (++n >= 2) break; }
+      renderBody(li, m);
+      li.append(msgTools(li, m));
+      if (mentionsMe(m)) {
+        li.classList.add("mentioned");
+        if (!loadingHistory) onMentioned(m);
       }
-      if (n) li.append(wrap);
       lastMsg = m;
     }
     list.append(li);
     while (list.children.length > 200) list.firstElementChild.remove(); // página leve
     if (nearBottom || m.uid === myId) list.scrollTop = list.scrollHeight;
+  }
+
+  // Texto, links e vídeos de uma mensagem (usado também quando ela é editada).
+  function renderBody(li, m) {
+    li.querySelector(":scope > .body")?.remove();
+    li.querySelector(":scope > .embeds")?.remove();
+    const head = li.querySelector(":scope > .head");
+    head.querySelector(".edited")?.remove();
+    if (m.edited) {
+      const e = document.createElement("span");
+      e.className = "edited";
+      e.textContent = "(editado)";
+      head.append(e);
+    }
+    if (!m.text) return;
+    const body = document.createElement("div");
+    body.className = "body";
+    const urls = linkify(m.text, body);
+    head.after(body);
+    const wrap = document.createElement("div");
+    wrap.className = "embeds";
+    let n = 0;
+    for (const u of urls) {
+      const em = embedFor(u);
+      if (em) { wrap.append(em); if (++n >= 2) break; }
+    }
+    if (n) li.append(wrap);
+  }
+
+  // Botões de editar/apagar que aparecem ao passar o mouse.
+  function msgTools(li, m) {
+    const tools = document.createElement("div");
+    tools.className = "msg-tools";
+    const mine = myMsgs.has(m.id);
+    if (mine) {
+      const ed = document.createElement("button");
+      ed.type = "button";
+      ed.textContent = "Editar";
+      ed.addEventListener("click", () => startEdit(li));
+      tools.append(ed);
+    }
+    if (mine || amAdmin || users.get(myId)?.isHost) {
+      const del = document.createElement("button");
+      del.type = "button";
+      del.textContent = "Apagar";
+      del.addEventListener("click", () => {
+        if (del.dataset.armed) { socket.emit("msg-delete", m.id); return; }
+        del.dataset.armed = "1";
+        del.textContent = "Apagar mesmo?";
+        setTimeout(() => { if (del.isConnected) { delete del.dataset.armed; del.textContent = "Apagar"; } }, 3000);
+      });
+      tools.append(del);
+    }
+    if (!tools.children.length) tools.hidden = true;
+    return tools;
+  }
+  function startEdit(li) {
+    const m = li._m;
+    if (!m || li.querySelector(".edit-box")) return;
+    const box = document.createElement("div");
+    box.className = "edit-box";
+    const ta = document.createElement("textarea");
+    ta.value = m.text || "";
+    ta.maxLength = 2000;
+    ta.rows = 2;
+    const hint = document.createElement("small");
+    hint.textContent = "Enter salva · Esc cancela";
+    box.append(ta, hint);
+    const body = li.querySelector(":scope > .body");
+    if (body) body.replaceWith(box); else li.querySelector(":scope > .head").after(box);
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    const done = (save) => {
+      const t = ta.value.trim();
+      if (save && t !== (m.text || "") && (t || m.image)) socket.emit("msg-edit", { id: m.id, text: t });
+      box.remove();
+      renderBody(li, m);
+    };
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); done(true); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); }
+    });
+  }
+  const msgEl = (id) => [...$("messages").children].find((x) => x.dataset.id === id);
+  socket.on("msg-update", ({ id, text, edited }) => {
+    const li = msgEl(id);
+    if (!li?._m) return;
+    li._m.text = text;
+    li._m.edited = edited;
+    if (!li.querySelector(".edit-box")) renderBody(li, li._m);
+  });
+  socket.on("msg-delete", (id) => {
+    const li = msgEl(id);
+    if (!li) return;
+    const next = li.nextElementSibling;
+    if (!li.classList.contains("cont") && next?.classList.contains("cont")) next.classList.remove("cont");
+    li.remove();
+  });
+
+  // @menções: destaca no texto e avisa quem foi mencionado.
+  const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const myNick = () => users.get(myId)?.name || myName || "";
+  function appendText(el, text) {
+    if (!text) return;
+    const names = [...new Set([...users.values()].map((u) => u.name))].sort((a, b) => b.length - a.length).map(escRe);
+    const re = new RegExp(`@(${["todos", "everyone", ...names].join("|")})(?![\\p{L}\\p{N}_])`, "giu");
+    let last = 0;
+    for (const mt of text.matchAll(re)) {
+      el.append(document.createTextNode(text.slice(last, mt.index)));
+      const s = document.createElement("span");
+      s.className = "mention";
+      s.textContent = mt[0];
+      const who = mt[1].toLowerCase();
+      if (who === myNick().toLowerCase() || who === "todos" || who === "everyone") s.classList.add("me");
+      el.append(s);
+      last = mt.index + mt[0].length;
+    }
+    el.append(document.createTextNode(text.slice(last)));
+  }
+  function mentionsMe(m) {
+    if (!m.text || m.uid === myId || !myNick()) return false;
+    return new RegExp(`@(${escRe(myNick())}|todos|everyone)(?![\\p{L}\\p{N}_])`, "iu").test(m.text);
+  }
+  function onMentioned(m) {
+    const msg = `${m.name} mencionou você`;
+    toast(msg, 4000);
+    if (!dnd()) chime([988, 1319, 988]);
+    if (document.hidden) {
+      flashTitle(`@ ${m.name} mencionou você`);
+      try {
+        if (!dnd() && Notification.permission === "granted") {
+          const n = new Notification("Resenha", { body: `${m.name}: ${m.text.slice(0, 120)}`, tag: "resenha-mencao" });
+          n.onclick = () => { window.focus(); n.close(); };
+        }
+      } catch {}
+    }
   }
 
   const URL_RE = /(https?:\/\/[^\s<>"']+)/g;
@@ -531,14 +708,14 @@
     let last = 0;
     for (const match of text.matchAll(URL_RE)) {
       let url = match[0].replace(/[),.!?;:]+$/, "");
-      el.append(document.createTextNode(text.slice(last, match.index)));
+      appendText(el, text.slice(last, match.index));
       const a = document.createElement("a");
       a.href = url; a.textContent = url; a.target = "_blank"; a.rel = "noopener noreferrer";
       el.append(a);
       urls.push(url);
       last = match.index + url.length;
     }
-    el.append(document.createTextNode(text.slice(last)));
+    appendText(el, text.slice(last));
     return urls;
   }
 
@@ -735,14 +912,70 @@
   $("menuBtn").addEventListener("click", () => $("app").classList.toggle("menu-open"));
   $("main").addEventListener("click", (e) => { if (!e.target.closest("#menuBtn")) $("app").classList.remove("menu-open"); });
 
+  // ---------- Autocompletar @nome ----------
+  const mbox = $("mentionBox");
+  let mItems = [], mIdx = 0, mStart = -1;
+  function mentionQuery() {
+    const pos = input.selectionStart;
+    const before = input.value.slice(0, pos);
+    const mt = before.match(/(^|\s)@([^\s@]*)$/);
+    return mt ? { start: pos - mt[2].length - 1, q: mt[2].toLowerCase() } : null;
+  }
+  function hideMentions() { mbox.hidden = true; mItems = []; mIdx = 0; }
+  function updateMentions() {
+    const mq = mentionQuery();
+    if (!mq) return hideMentions();
+    const names = [...new Set([...users.values()].filter((u) => u.id !== myId).map((u) => u.name))];
+    mItems = ["todos", ...names].filter((n) => n.toLowerCase().includes(mq.q)).slice(0, 8);
+    if (!mItems.length) return hideMentions();
+    mStart = mq.start;
+    mIdx = Math.min(mIdx, mItems.length - 1);
+    mbox.innerHTML = "";
+    mItems.forEach((n, i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "mention-opt" + (i === mIdx ? " sel" : "");
+      b.textContent = "@" + n + (n === "todos" ? "  (avisa todo mundo)" : "");
+      b.addEventListener("mousedown", (e) => { e.preventDefault(); pickMention(i); });
+      mbox.append(b);
+    });
+    mbox.hidden = false;
+  }
+  function pickMention(i) {
+    const n = mItems[i];
+    if (!n) return;
+    const pos = input.selectionStart;
+    input.value = input.value.slice(0, mStart) + "@" + n + " " + input.value.slice(pos);
+    const c = mStart + n.length + 2;
+    input.setSelectionRange(c, c);
+    hideMentions();
+    autosize();
+    input.focus();
+  }
+  input.addEventListener("keydown", (e) => {
+    if (mbox.hidden) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      mIdx = (mIdx + (e.key === "ArrowDown" ? 1 : -1) + mItems.length) % mItems.length;
+      updateMentions();
+    } else if (e.key === "Enter" || e.key === "Tab") {
+      pickMention(mIdx);
+    } else if (e.key === "Escape") {
+      hideMentions();
+    } else return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+  input.addEventListener("input", updateMentions);
+  input.addEventListener("click", updateMentions);
+  input.addEventListener("blur", () => setTimeout(hideMentions, 150));
+
   // ---------- Chamar atenção ----------
   $("nudgeAllBtn").addEventListener("click", () => socket.emit("nudge", null));
   socket.on("nudge-wait", (s) => toast(`Calma! Espere ${s}s para chamar de novo.`));
   socket.on("nudge", ({ name, all }) => {
     const msg = all ? `${name} está chamando a atenção de todo mundo!` : `${name} está chamando sua atenção!`;
     toast(msg, 4000);
-    shake();
-    alertSound();
+    if (!dnd()) { shake(); alertSound(); }
     try { navigator.vibrate?.([200, 100, 200]); } catch {}
     if (document.hidden) {
       flashTitle(`🔔 ${name} chamou você!`);
@@ -892,9 +1125,22 @@
     const sink = $("audioSink");
 
     // Minha própria tela (prévia sem áudio)
+    // Quem compartilha não vê a própria tela aqui: evita o "espelho infinito" e economiza memória.
     if (screenStream) {
       keep.add(screenStream.id);
-      ensureTile(screenStream, { id: myId, name: "Você" }, true);
+      if (!mediaEls.has(screenStream.id)) {
+        const t = document.createElement("div");
+        t.className = "tile mine";
+        const p = document.createElement("p");
+        p.textContent = "Você está compartilhando a tela. Para não aparecer o efeito de espelho, escolha a janela do jogo em vez da tela inteira.";
+        const stop = document.createElement("button");
+        stop.type = "button";
+        stop.textContent = "Parar de compartilhar";
+        stop.addEventListener("click", () => stopShare(true));
+        t.append(p, stop);
+        stage.append(t);
+        mediaEls.set(screenStream.id, t);
+      }
     }
 
     for (const [peerId, streams] of remoteStreams) {
@@ -914,6 +1160,7 @@
             a.autoplay = true;
             a.dataset.peer = peerId;
             a.srcObject = stream;
+            if (canSink && prefs.outId) a.setSinkId(prefs.outId).catch(() => {});
             sink.append(a);
             mediaEls.set(stream.id, a);
             a.play().catch(() => toast("Clique em qualquer lugar para liberar o áudio"));
@@ -926,6 +1173,8 @@
       if (!keep.has(sid)) {
         el.remove();
         mediaEls.delete(sid);
+        const b = boosts.get(sid);
+        if (b) { try { b.src.disconnect(); b.gain.disconnect(); } catch {} boosts.delete(sid); }
         for (const [k, v] of analysers) if (v.streamId === sid) { try { v.src.disconnect(); } catch {} analysers.delete(k); }
       }
     }
@@ -946,6 +1195,7 @@
     const v = document.createElement("video");
     v.autoplay = true; v.playsInline = true; v.muted = isMine;
     v.srcObject = stream;
+    if (canSink && prefs.outId) v.setSinkId?.(prefs.outId).catch(() => {});
     const label = document.createElement("span");
     label.className = "label";
     label.textContent = isMine ? "Sua tela (prévia)" : `Tela de ${user.name}`;
@@ -982,11 +1232,30 @@
     return tile;
   }
 
+  // Volume de cada amigo: até 100% pelo próprio player; acima disso passa por um amplificador.
   function applyVolumes() {
-    for (const el of mediaEls.values()) {
+    for (const [sid, el] of mediaEls) {
       if (el.tagName !== "AUDIO") continue;
-      const vol = volumes.get(el.dataset.peer) ?? 1;
-      el.muted = !inVoice || deafened || vol === 0;
+      const u = users.get(el.dataset.peer);
+      const vol = volumes.get(el.dataset.peer) ?? prefs.vols[u?.name] ?? 1;
+      const off = !inVoice || deafened || vol === 0;
+      let b = boosts.get(sid);
+      if (vol > 1 && !off) {
+        const ctx = ensureCtx();
+        if (ctx && !b) {
+          try {
+            const src = ctx.createMediaStreamSource(el.srcObject);
+            const gain = ctx.createGain();
+            src.connect(gain);
+            gain.connect(ctx.destination);
+            b = { src, gain };
+            boosts.set(sid, b);
+          } catch {}
+        }
+        if (b) { b.gain.gain.value = vol; el.muted = true; continue; }
+      }
+      if (b) { try { b.src.disconnect(); b.gain.disconnect(); } catch {} boosts.delete(sid); }
+      el.muted = off;
       el.volume = Math.min(1, vol);
     }
   }
@@ -998,6 +1267,7 @@
   function ensureCtx() {
     if (!audioCtx) {
       try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return null; }
+      if (prefs.outId && audioCtx.setSinkId) audioCtx.setSinkId(prefs.outId).catch(() => {});
     }
     if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
     return audioCtx;
@@ -1024,9 +1294,12 @@
       an.getByteTimeDomainData(data);
       let sum = 0;
       for (const v of data) { const x = (v - 128) / 128; sum += x * x; }
+      const rms = Math.sqrt(sum / data.length);
       const uid = key === "me" ? myId : key;
       const u = users.get(uid);
-      const talking = Math.sqrt(sum / data.length) > 0.035 && !(u?.muted || u?.deafened) && !(key === "me" && muted);
+      const talking = key === "me"
+        ? !muted && !deafened && rms > Math.max(0.035, prefs.sens ? thr() : 0)
+        : rms > 0.035 && !(u?.muted || u?.deafened);
       if (talking !== speaking.has(uid)) { talking ? speaking.add(uid) : speaking.delete(uid); changed = true; }
     }
     // Quem saiu da voz para de aparecer como "falando".
@@ -1038,10 +1311,294 @@
     }
   }, 100);
 
+  // ---------- Microfone com sensibilidade (roda num processador de áudio: funciona com a aba em segundo plano) ----------
+  const GATE_SRC = `
+class Gate extends AudioWorkletProcessor {
+  constructor() { super(); this.thr = 0; this.g = 1; this.hold = 0; this.buf = new Float32Array(128); this.port.onmessage = (e) => { this.thr = e.data.thr || 0; }; }
+  process(inputs, outputs) {
+    const inp = inputs[0], out = outputs[0];
+    if (!inp || !inp.length) return true;
+    const ch0 = inp[0], n = ch0.length;
+    let s = 0;
+    for (let i = 0; i < n; i++) s += ch0[i] * ch0[i];
+    const rms = Math.sqrt(s / n);
+    if (!this.thr || rms > this.thr) this.hold = sampleRate * 0.35; else this.hold = Math.max(0, this.hold - n);
+    const target = this.hold > 0 ? 1 : 0;
+    let g = this.g;
+    for (let i = 0; i < n; i++) { g += (target - g) * (target > g ? 0.05 : 0.002); this.buf[i] = g; }
+    this.g = g;
+    for (let c = 0; c < out.length; c++) { const src = inp[c] || ch0, o = out[c]; for (let i = 0; i < n; i++) o[i] = src[i] * this.buf[i]; }
+    return true;
+  }
+}
+registerProcessor("resenha-gate", Gate);`;
+  const micConstraints = () => ({
+    deviceId: prefs.micId ? { exact: prefs.micId } : undefined,
+    echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+  });
+  async function openRawMic() {
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
+    } catch (err) {
+      if (!prefs.micId || (err.name !== "OverconstrainedError" && err.name !== "NotFoundError")) throw err;
+      prefs.micId = ""; // o microfone escolhido sumiu: volta para o padrão
+      savePrefs();
+      return await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
+    }
+  }
+  const setGate = () => gateNode?.port.postMessage({ thr: prefs.sens ? thr() : 0 });
+  function applyMicEnabled() {
+    micStream?.getAudioTracks().forEach((t) => (t.enabled = !muted && !deafened));
+  }
+  // Liga o microfone cru ao filtro de sensibilidade e ao medidor de "falando".
+  function wireMic() {
+    const ctx = ensureCtx();
+    const old = analysers.get("me");
+    if (old) { try { old.src.disconnect(); } catch {} analysers.delete("me"); }
+    try { micSrc?.disconnect(); } catch {}
+    micSrc = null;
+    if (!ctx || !rawMic) return;
+    micSrc = ctx.createMediaStreamSource(rawMic);
+    if (gateNode) micSrc.connect(gateNode);
+    const an = ctx.createAnalyser();
+    an.fftSize = 512;
+    micSrc.connect(an);
+    analysers.set("me", { an, src: an, data: new Uint8Array(an.fftSize), streamId: "me" });
+  }
+  async function buildMic() {
+    rawMic = await openRawMic();
+    const ctx = ensureCtx();
+    micStream = rawMic;
+    if (ctx?.audioWorklet) {
+      try {
+        if (!gateReady) {
+          await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([GATE_SRC], { type: "application/javascript" })));
+          gateReady = true;
+        }
+        gateNode = new AudioWorkletNode(ctx, "resenha-gate");
+        const dest = ctx.createMediaStreamDestination();
+        gateNode.connect(dest);
+        micStream = dest.stream;
+        setGate();
+      } catch { gateNode = null; micStream = rawMic; }
+    }
+    wireMic();
+  }
+  function stopMic() {
+    rawMic?.getTracks().forEach((t) => t.stop());
+    if (micStream !== rawMic) micStream?.getTracks().forEach((t) => t.stop());
+    try { micSrc?.disconnect(); gateNode?.disconnect(); } catch {}
+    rawMic = micSrc = gateNode = micStream = null;
+  }
+  async function switchMic() {
+    let s;
+    try { s = await openRawMic(); } catch { toast("Não consegui trocar o microfone."); return; }
+    const oldRaw = rawMic;
+    rawMic = s;
+    if (gateNode) {
+      wireMic(); // o que vai para os amigos continua o mesmo, só muda a entrada
+    } else {
+      const nt = s.getAudioTracks()[0];
+      for (const p of peers.values()) for (const snd of p.mic) await snd.replaceTrack(nt).catch(() => {});
+      micStream = s;
+      wireMic();
+    }
+    oldRaw?.getTracks().forEach((t) => t.stop());
+    applyMicEnabled();
+    toast("Microfone trocado");
+  }
+
+  // ---------- Configurações (status, microfone, saída de som, sensibilidade, soundboard) ----------
+  const canSink = "setSinkId" in HTMLMediaElement.prototype;
+  let testStream = null, testSrc = null, testAn = null, hearing = false, meterRaf = 0;
+  const ST_LABEL = { online: "Disponível", away: "Ausente", dnd: "Não perturbe" };
+  function renderMe() {
+    const s = prefs.status;
+    $("meStatus").textContent = s.text || ST_LABEL[s.mode] || "";
+    $("meDot").dataset.st = s.mode;
+  }
+  async function fillDevices() {
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const fill = (sel, kind, cur) => {
+        sel.innerHTML = "";
+        const o0 = document.createElement("option");
+        o0.value = "";
+        o0.textContent = "Padrão do sistema";
+        sel.append(o0);
+        for (const d of list) {
+          if (d.kind !== kind || !d.deviceId || d.deviceId === "default" || d.deviceId === "communications") continue;
+          const o = document.createElement("option");
+          o.value = d.deviceId;
+          o.textContent = d.label || (kind === "audioinput" ? "Microfone" : "Saída de som");
+          sel.append(o);
+        }
+        sel.value = cur || "";
+        if (sel.value !== (cur || "")) sel.value = "";
+      };
+      fill($("micSel"), "audioinput", prefs.micId);
+      fill($("outSel"), "audiooutput", prefs.outId);
+    } catch {}
+    $("outSel").hidden = $("outLbl").hidden = !canSink;
+  }
+  function stopTest() {
+    cancelAnimationFrame(meterRaf);
+    try { testSrc?.disconnect(); } catch {}
+    testStream?.getTracks().forEach((t) => t.stop());
+    testStream = testSrc = testAn = null;
+  }
+  async function startTest() {
+    stopTest();
+    const ctx = ensureCtx();
+    if (!ctx) return;
+    try { testStream = await openRawMic(); } catch { toast("Não consegui abrir o microfone para o teste."); return; }
+    if ($("settings").hidden) { stopTest(); return; }
+    testSrc = ctx.createMediaStreamSource(testStream);
+    testAn = ctx.createAnalyser();
+    testAn.fftSize = 512;
+    testSrc.connect(testAn);
+    if (hearing) testSrc.connect(ctx.destination);
+    const data = new Uint8Array(testAn.fftSize);
+    const loop = () => {
+      if (!testAn) return;
+      testAn.getByteTimeDomainData(data);
+      let s = 0;
+      for (const v of data) { const x = (v - 128) / 128; s += x * x; }
+      const rms = Math.sqrt(s / data.length);
+      $("meterBar").style.width = Math.min(100, rms / 0.15 * 100) + "%";
+      $("meterBar").classList.toggle("open", !prefs.sens || rms > thr());
+      meterRaf = requestAnimationFrame(loop);
+    };
+    loop();
+    fillDevices(); // com a permissão dada, os nomes dos aparelhos aparecem
+  }
+  function renderSettings() {
+    $("stMode").value = prefs.status.mode;
+    $("stText").value = prefs.status.text;
+    $("sens").value = prefs.sens;
+    $("sensVal").textContent = prefs.sens ? prefs.sens + "%" : "(desligada: microfone sempre aberto)";
+    $("meterMark").hidden = !prefs.sens;
+    $("meterMark").style.left = Math.min(100, prefs.sens) + "%";
+    $("sbVol").value = prefs.sbVol;
+    $("sbMute").checked = !!prefs.sbMute;
+    $("hearMe").textContent = hearing ? "Parar de ouvir minha voz" : "Ouvir minha voz (use fone)";
+  }
+  function closeSettings() { $("settings").hidden = true; hearing = false; stopTest(); }
+  $("settingsBtn").addEventListener("click", () => {
+    $("settings").hidden = false;
+    renderSettings();
+    fillDevices();
+    startTest();
+    $("settingsClose").focus();
+  });
+  $("settingsClose").addEventListener("click", closeSettings);
+  $("settings").addEventListener("click", (e) => { if (e.target.id === "settings") closeSettings(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("settings").hidden) closeSettings(); });
+  $("micSel").addEventListener("change", async () => {
+    prefs.micId = $("micSel").value;
+    savePrefs();
+    startTest();
+    if (rawMic) await switchMic();
+  });
+  $("outSel").addEventListener("change", () => {
+    prefs.outId = $("outSel").value;
+    savePrefs();
+    for (const el of mediaEls.values()) {
+      const media = el.tagName === "AUDIO" ? el : el.querySelector("video");
+      media?.setSinkId?.(prefs.outId).catch(() => {});
+    }
+    audioCtx?.setSinkId?.(prefs.outId)?.catch?.(() => {});
+    chime([660, 880]);
+  });
+  $("sens").addEventListener("input", () => { prefs.sens = +$("sens").value; savePrefs(); setGate(); renderSettings(); });
+  $("hearMe").addEventListener("click", () => { hearing = !hearing; renderSettings(); startTest(); });
+  $("sbVol").addEventListener("input", () => { prefs.sbVol = +$("sbVol").value; savePrefs(); });
+  $("sbMute").addEventListener("change", () => { prefs.sbMute = $("sbMute").checked; savePrefs(); });
+  const saveStatus = () => {
+    prefs.status = { mode: $("stMode").value, text: $("stText").value.trim().slice(0, 40) };
+    savePrefs();
+    renderMe();
+    if (joined) sendState();
+  };
+  $("stMode").addEventListener("change", saveStatus);
+  $("stText").addEventListener("change", saveStatus);
+  for (const t of ["Jogando CS2", "Jogando LoL", "Volto já", "Só no chat", ""]) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "chip";
+    b.textContent = t || "Limpar";
+    b.addEventListener("click", () => { $("stText").value = t; saveStatus(); });
+    $("stChips").append(b);
+  }
+  renderMe();
+
+  // ---------- Soundboard (efeitos gerados na hora, sem arquivos: fica leve) ----------
+  const SOUNDS = [["buzina", "Buzina"], ["tambor", "Ba dum tss"], ["vitoria", "Vitória"], ["triste", "Triste"],
+    ["suspense", "Suspense"], ["moeda", "Moeda"], ["errou", "Errou!"], ["palmas", "Palmas"]];
+  function sfx(id) {
+    const ctx = ensureCtx();
+    if (!ctx) return;
+    const out = ctx.createGain();
+    out.gain.value = (prefs.sbVol ?? 70) / 100 * 0.5;
+    out.connect(ctx.destination);
+    const t0 = ctx.currentTime + 0.03;
+    const tone = (type, f, start, dur, vol = 1, f2) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(f, t0 + start);
+      if (f2) o.frequency.exponentialRampToValueAtTime(f2, t0 + start + dur);
+      g.gain.setValueAtTime(0.0001, t0 + start);
+      g.gain.exponentialRampToValueAtTime(vol, t0 + start + 0.015);
+      g.gain.setValueAtTime(vol, t0 + start + dur * 0.7);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + start + dur);
+      o.connect(g).connect(out);
+      o.start(t0 + start);
+      o.stop(t0 + start + dur + 0.02);
+    };
+    const noise = (start, dur, vol = 1, hp = 1000) => {
+      const len = Math.ceil(ctx.sampleRate * dur), buf = ctx.createBuffer(1, len, ctx.sampleRate), d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+      s.buffer = buf; f.type = "highpass"; f.frequency.value = hp; g.gain.value = vol;
+      s.connect(f).connect(g).connect(out);
+      s.start(t0 + start);
+    };
+    switch (id) {
+      case "buzina": for (const s of [0, 0.25, 0.5]) for (const f of [233, 294, 349]) tone("sawtooth", f, s, s === 0.5 ? 0.7 : 0.18, 0.25); break;
+      case "tambor": tone("sine", 160, 0, 0.15, 1, 60); tone("sine", 140, 0.22, 0.15, 1, 55); noise(0.45, 0.5, 0.6, 6000); break;
+      case "vitoria": [523, 659, 784, 1047].forEach((f, i) => tone("square", f, i * 0.12, i === 3 ? 0.5 : 0.12, 0.25)); break;
+      case "triste": [392, 370, 349, 330].forEach((f, i) => tone("sawtooth", f, i * 0.45, i === 3 ? 0.9 : 0.4, 0.3, i === 3 ? 300 : undefined)); break;
+      case "suspense": tone("sawtooth", 147, 0, 0.25, 0.4); tone("sawtooth", 139, 0.35, 0.25, 0.4); tone("sawtooth", 131, 0.7, 1.2, 0.45); break;
+      case "moeda": tone("square", 988, 0, 0.08, 0.3); tone("square", 1319, 0.08, 0.35, 0.3); break;
+      case "errou": tone("square", 140, 0, 0.25, 0.35); tone("square", 110, 0.28, 0.45, 0.35); break;
+      case "palmas": for (let i = 0; i < 14; i++) noise(i * 0.07 + Math.random() * 0.03, 0.06, 0.8, 1500); break;
+    }
+    setTimeout(() => out.disconnect(), 3000);
+  }
+  const sbBox = $("soundboard");
+  for (const [id, name] of SOUNDS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = name;
+    b.addEventListener("click", () => { socket.emit("sound", id); sbBox.hidden = true; });
+    sbBox.append(b);
+  }
+  $("sbBtn").addEventListener("click", (e) => { e.stopPropagation(); sbBox.hidden = !sbBox.hidden; });
+  document.addEventListener("click", (e) => {
+    if (!sbBox.hidden && !sbBox.contains(e.target) && !e.target.closest("#sbBtn")) sbBox.hidden = true;
+  });
+  socket.on("sound-wait", (s) => toast(`Espere ${s}s para tocar outro efeito.`));
+  socket.on("sound", ({ id, by, name }) => {
+    if (deafened || (prefs.sbMute && by !== myId)) return;
+    sfx(id);
+    const label = SOUNDS.find((x) => x[0] === id)?.[1] || "efeito";
+    if (by !== myId) toast(`${name} tocou: ${label}`, 1800);
+  });
+
   // ---------- Controles de voz ----------
   function sendState() {
     socket.emit("state", {
-      channel: myChannel, muted, deafened,
+      channel: myChannel, muted, deafened, status: prefs.status,
       sharing: !!screenStream,
       micStreamId: micStream?.id || null,
       screenStreamId: screenStream?.id || null,
@@ -1074,15 +1631,13 @@
     }
     ensureCtx();
     try {
-      micStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
+      await buildMic();
     } catch (err) {
+      stopMic();
       toast("Não consegui acessar o microfone: " + (err.name === "NotAllowedError" ? "permissão negada." : err.message), 5000);
       return false;
     }
-    micStream.getAudioTracks().forEach((t) => (t.enabled = !muted && !deafened));
-    watchSpeaking("me", micStream);
+    applyMicEnabled();
     return true;
   }
 
@@ -1108,8 +1663,7 @@
 
   function leaveVoice() {
     stopShare(false);
-    micStream?.getTracks().forEach((t) => t.stop());
-    micStream = null;
+    stopMic();
     const me = analysers.get("me");
     if (me) { try { me.src.disconnect(); } catch {} analysers.delete("me"); }
     if (inVoice) chime([660, 440]);
@@ -1127,13 +1681,13 @@
     if (!inVoice) return;
     if (deafened) { deafened = false; muted = false; }
     else muted = !muted;
-    micStream?.getAudioTracks().forEach((t) => (t.enabled = !muted && !deafened));
+    applyMicEnabled();
     sendState(); renderControls(); applyVolumes();
   }
   $("muteBtn").addEventListener("click", toggleMute);
   $("deafBtn").addEventListener("click", () => {
     deafened = !deafened;
-    micStream?.getAudioTracks().forEach((t) => (t.enabled = !muted && !deafened));
+    applyMicEnabled();
     sendState(); renderControls(); applyVolumes();
   });
   document.addEventListener("keydown", (e) => {

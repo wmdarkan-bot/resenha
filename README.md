@@ -13,6 +13,12 @@ Salas de chat, voz e compartilhamento de tela pra jogar com os amigos. Seus amig
 - **Imagens no chat**: botão de anexar, Ctrl+V ou arrastar para a conversa. Clicando, a imagem abre grande. JPG, PNG, GIF e WEBP de até 3 MB (fotos grandes são reduzidas automaticamente). As imagens ficam só na memória do servidor e somem quando a sala fecha.
 - **Leve e escura**: modo escuro por padrão (botão de sol/lua para o modo claro), sem fontes externas, vídeos do chat só carregam quando você clica e a página guarda só as últimas 200 mensagens.
 - **Sons de entrada e saída**: toca um som quando alguém entra ou sai da sala ou do seu canal de voz (fica mudo se você desligar o som).
+- **Configurações** (engrenagem ao lado do seu nome): escolher microfone e saída de som, testar o microfone, ajustar a sensibilidade (o microfone só abre quando você fala), volume do soundboard e status.
+- **Status**: Disponível, Ausente ou Não perturbe, com uma frase como "Jogando CS2" que aparece embaixo do seu nome.
+- **Volume de cada amigo de 0% a 200%**: clique (ou botão direito) no nome dele no canal de voz. O navegador lembra o volume de cada um.
+- **@menções**: digite @ para escolher alguém (ou @todos). A pessoa recebe som, destaque e notificação.
+- **Editar e apagar mensagens**: passe o mouse na sua mensagem. O dono da sala e o administrador também podem apagar mensagens dos outros.
+- **Soundboard**: botão de nota musical nos controles de voz, com 8 efeitos que todo mundo do canal ouve.
 - **Voz** com mutar (Ctrl+M), desligar o som de todos, volume individual (clique no nome da pessoa) e destaque em quem está falando.
 - **Compartilhar tela ou jogo** em até 1080p/60fps, com o som do jogo (Chrome/Edge). Quem está só no chat também consegue assistir. Dá pra abrir em tela cheia com duplo clique.
 

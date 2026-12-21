@@ -14,6 +14,7 @@ const MAX_CHANNELS = 20;      // canais de voz por sala
 const DEFAULT_CHANNELS = [
   ["geral", "Geral"], ["cs2", "Counter-Strike 2"], ["lol", "League of Legends"],
 ].map(([id, name]) => ({ id, name }));
+const SOUND_IDS = new Set(["buzina", "tambor", "vitoria", "triste", "suspense", "moeda", "errou", "palmas"]);
 
 const app = express();
 const server = http.createServer(app);
@@ -89,7 +90,7 @@ const COLORS = ["#ff6b6b", "#feca57", "#48dbfb", "#1dd1a1", "#ff9ff3", "#54a0ff"
 
 function publicUser(u, room) {
   return {
-    id: u.id, name: u.name, color: u.color, isHost: room.hostId === u.id, channel: u.channel,
+    id: u.id, name: u.name, color: u.color, isHost: room.hostId === u.id, channel: u.channel, status: u.status || null,
     inVoice: u.inVoice, muted: u.muted, deafened: u.deafened,
     sharing: u.sharing, micStreamId: u.micStreamId, screenStreamId: u.screenStreamId,
   };
@@ -103,7 +104,7 @@ function pushMessage(roomName, msg) {
   const room = rooms.get(roomName);
   if (!room) return;
   room.history.push(msg);
-  if (room.history.length > MAX_HISTORY) room.history.shift();
+  if (room.history.length > MAX_HISTORY) room.owners?.delete(room.history.shift().id);
   io.to(roomName).emit("message", msg);
 }
 let seq = 0;
@@ -141,6 +142,7 @@ function admit(socket, roomName, name, token, makeHost) {
   return {
     ok: true, room: roomName, token, me: publicUser(user, room),
     users: userList(room), history: room.history, channels: room.channels,
+    mine: room.history.filter((m) => room.owners?.get(m.id) === token).map((m) => m.id),
   };
 }
 
@@ -165,7 +167,7 @@ io.on("connection", (socket) => {
       }
       // Sala nova: quem cria vira o dono.
       roomObj = {
-        users: new Map(), history: [], hostId: null, pending: new Map(), tokens: new Map(), images: [],
+        users: new Map(), history: [], hostId: null, pending: new Map(), tokens: new Map(), images: [], owners: new Map(),
         channels: DEFAULT_CHANNELS.map((c) => ({ ...c })),
         persistent: !!ADMIN_KEY, // sala do administrador fica aberta até ele fechar
       };
@@ -244,7 +246,9 @@ io.on("connection", (socket) => {
     const user = room?.users.get(socket.id);
     const t = String(text || "").trim().slice(0, MAX_MSG_LEN);
     if (!user || !t) return;
-    pushMessage(socket.data.room, { id: newId(), uid: user.id, name: user.name, color: user.color, text: t, ts: Date.now() });
+    const msg = { id: newId(), uid: user.id, name: user.name, color: user.color, text: t, ts: Date.now() };
+    room.owners.set(msg.id, socket.data.token);
+    pushMessage(socket.data.room, msg);
   });
 
   // Imagem no chat (o navegador já reduz o tamanho antes de enviar).
@@ -267,8 +271,53 @@ io.on("connection", (socket) => {
     room.images.push(id);
     while (imageBytes > MAX_TOTAL_IMAGE_BYTES && images.size) dropImage(images.keys().next().value);
     const t = String(caption || "").trim().slice(0, MAX_MSG_LEN);
-    pushMessage(socket.data.room, { id: newId(), uid: user.id, name: user.name, color: user.color, text: t, image: "/img/" + id, ts: now });
+    const msg = { id: newId(), uid: user.id, name: user.name, color: user.color, text: t, image: "/img/" + id, ts: now };
+    room.owners.set(msg.id, socket.data.token);
+    pushMessage(socket.data.room, msg);
     done({ ok: true });
+  });
+
+  // Editar e apagar mensagens (cada um edita as suas; dono e administrador também podem apagar).
+  socket.on("msg-edit", ({ id, text } = {}) => {
+    const room = currentRoom();
+    if (!room?.users.has(socket.id)) return;
+    const m = room.history.find((x) => x.id === id);
+    const t = String(text || "").trim().slice(0, MAX_MSG_LEN);
+    if (!m || m.system || room.owners.get(m.id) !== socket.data.token || (!t && !m.image)) return;
+    m.text = t;
+    m.edited = true;
+    io.to(socket.data.room).emit("msg-update", { id: m.id, text: t, edited: true });
+  });
+  socket.on("msg-delete", (id) => {
+    const room = currentRoom();
+    if (!room?.users.has(socket.id)) return;
+    const i = room.history.findIndex((x) => x.id === id);
+    if (i < 0) return;
+    const m = room.history[i];
+    const mine = room.owners.get(m.id) === socket.data.token;
+    if (m.system || !(mine || isHost() || socket.data.isAdmin)) return;
+    room.history.splice(i, 1);
+    room.owners.delete(m.id);
+    if (m.image) {
+      const imgId = m.image.slice(5);
+      dropImage(imgId);
+      room.images = room.images.filter((x) => x !== imgId);
+    }
+    io.to(socket.data.room).emit("msg-delete", m.id);
+  });
+
+  // Soundboard: toca para quem está no mesmo canal de voz.
+  socket.on("sound", (id) => {
+    const room = currentRoom();
+    const user = room?.users.get(socket.id);
+    if (!user || !user.channel || !SOUND_IDS.has(id)) return;
+    const now = Date.now();
+    const wait = 3000 - (now - (socket.data.lastSound || 0));
+    if (wait > 0) { socket.emit("sound-wait", Math.ceil(wait / 1000)); return; }
+    socket.data.lastSound = now;
+    for (const u of room.users.values()) {
+      if (u.channel === user.channel) io.to(u.id).emit("sound", { id, by: user.id, name: user.name });
+    }
   });
 
   socket.on("typing", () => {
@@ -359,6 +408,10 @@ io.on("connection", (socket) => {
     }
     user.inVoice = !!user.channel;
     for (const k of ["muted", "deafened", "sharing"]) if (k in patch) user[k] = !!patch[k];
+    if (patch.status && typeof patch.status === "object") {
+      const mode = ["online", "away", "dnd"].includes(patch.status.mode) ? patch.status.mode : "online";
+      user.status = { mode, text: String(patch.status.text || "").replace(/\s+/g, " ").trim().slice(0, 40) };
+    }
     for (const k of ["micStreamId", "screenStreamId"]) {
       if (k in patch) user[k] = patch[k] ? String(patch[k]).slice(0, 100) : null;
     }
