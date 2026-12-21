@@ -1437,6 +1437,7 @@ registerProcessor("resenha-gate", Gate);`;
         if (sel.value !== (cur || "")) sel.value = "";
       };
       fill($("micSel"), "audioinput", prefs.micId);
+      fill($("micQuick"), "audioinput", prefs.micId);
       fill($("outSel"), "audiooutput", prefs.outId);
     } catch {}
     $("outSel").hidden = $("outLbl").hidden = !canSink;
@@ -1500,6 +1501,14 @@ registerProcessor("resenha-gate", Gate);`;
     startTest();
     if (rawMic) await switchMic();
   });
+  // Escolha rápida do microfone, direto no painel de voz.
+  $("micQuick").addEventListener("change", async () => {
+    prefs.micId = $("micQuick").value;
+    savePrefs();
+    if (rawMic) await switchMic();
+    fillDevices();
+  });
+  navigator.mediaDevices?.addEventListener?.("devicechange", () => fillDevices());
   $("outSel").addEventListener("change", () => {
     prefs.outId = $("outSel").value;
     savePrefs();
@@ -1610,6 +1619,7 @@ registerProcessor("resenha-gate", Gate);`;
     $("voiceChName").textContent = ch ? "Voz conectada · " + ch.name : "Voz conectada";
     $("voiceControls").hidden = !inVoice;
     $("voiceStatus").hidden = !inVoice;
+    $("micPick").hidden = !inVoice;
     const mb = $("muteBtn"), db = $("deafBtn"), sb = $("shareBtn");
     mb.classList.toggle("on", muted || deafened);
     mb.innerHTML = svg(muted || deafened ? "i-mic-off" : "i-mic");
@@ -1638,6 +1648,7 @@ registerProcessor("resenha-gate", Gate);`;
       return false;
     }
     applyMicEnabled();
+    fillDevices(); // com o microfone liberado, os nomes dos aparelhos aparecem
     return true;
   }
 
