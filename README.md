@@ -12,6 +12,7 @@ Salas de chat, voz e compartilhamento de tela pra jogar com os amigos. Seus amig
 - **Canais de voz por jogo**: Geral, Counter-Strike 2 e League of Legends. É só clicar para entrar ou trocar de canal. Cada canal só ouve e só vê a tela de quem está nele. O dono da sala pode criar canais novos e apagar os que não usa.
 - **Imagens no chat**: botão de anexar, Ctrl+V ou arrastar para a conversa. Clicando, a imagem abre grande. JPG, PNG, GIF e WEBP de até 3 MB (fotos grandes são reduzidas automaticamente). As imagens ficam só na memória do servidor e somem quando a sala fecha.
 - **Leve e escura**: modo escuro por padrão (botão de sol/lua para o modo claro), sem fontes externas, vídeos do chat só carregam quando você clica e a página guarda só as últimas 200 mensagens.
+- **Sons de entrada e saída**: toca um som quando alguém entra ou sai da sala ou do seu canal de voz (fica mudo se você desligar o som).
 - **Voz** com mutar (Ctrl+M), desligar o som de todos, volume individual (clique no nome da pessoa) e destaque em quem está falando.
 - **Compartilhar tela ou jogo** em até 1080p/60fps, com o som do jogo (Chrome/Edge). Quem está só no chat também consegue assistir. Dá pra abrir em tela cheia com duplo clique.
 

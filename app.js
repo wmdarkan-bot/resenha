@@ -218,6 +218,39 @@
       box.append(card);
     }
   }
+  // Som quando alguém entra/sai da sala ou do seu canal de voz (como no Discord).
+  function playPresenceSounds(prev) {
+    if (!joined || !prev.size || deafened) return;
+    let up = false, down = false;
+    for (const [id, u] of users) {
+      if (id === myId) continue;
+      const p = prev.get(id);
+      if (!p) up = true;
+      else if (myChannel && u.channel === myChannel && p.channel !== myChannel) up = true;
+      else if (myChannel && p.channel === myChannel && u.channel !== myChannel) down = true;
+    }
+    for (const id of prev.keys()) if (id !== myId && !users.has(id)) down = true;
+    if (up) chime([660, 880]);
+    else if (down) chime([660, 440]);
+  }
+  function chime(freqs) {
+    if (deafened) return;
+    const ctx = ensureCtx();
+    if (!ctx) return;
+    try {
+      const t0 = ctx.currentTime + 0.02;
+      freqs.forEach((f, i) => {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = "sine"; o.frequency.value = f;
+        const t = t0 + i * 0.12;
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.18, t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+        o.connect(g); g.connect(ctx.destination);
+        o.start(t); o.stop(t + 0.24);
+      });
+    } catch {}
+  }
   function beep() {
     const ctx = ensureCtx();
     if (!ctx) return;
@@ -244,8 +277,10 @@
 
   // ---------- Usuários ----------
   function setUsers(list) {
+    const prev = new Map(users);
     users.clear();
     for (const u of list) users.set(u.id, u);
+    playPresenceSounds(prev);
     renderMembers();
     syncAllPeers();
     renderMedia();
@@ -1063,6 +1098,7 @@
     }
     myChannel = id;
     inVoice = true;
+    chime([660, 880]);
     sendState();
     renderControls();
     syncAllPeers();
@@ -1076,6 +1112,7 @@
     micStream = null;
     const me = analysers.get("me");
     if (me) { try { me.src.disconnect(); } catch {} analysers.delete("me"); }
+    if (inVoice) chime([660, 440]);
     inVoice = false;
     myChannel = null;
     syncAllPeers();

@@ -154,6 +154,7 @@ body.shake #app, body.shake #lobby { animation: shake .8s ease-in-out; }
 .members li.has-vol { flex-wrap: wrap; }
 .avatar { width: 30px; height: 30px; border-radius: 50%; flex: none; display: grid; place-items: center; font-weight: 700; font-size: 13px; color: #111; box-shadow: 0 0 0 2px var(--panel); transition: box-shadow .12s; }
 .avatar.speaking { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--accent); }
+.members li:has(.avatar.speaking) .nm { color: var(--accent); font-weight: 600; }
 
 #voicePanel { border-top: 1px solid var(--line); padding: 12px; display: grid; gap: 10px; background: var(--panel3); }
 .voice-status { display: flex; align-items: center; gap: 8px; color: var(--accent); font-weight: 600; font-size: 13px; }
