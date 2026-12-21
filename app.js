@@ -1125,22 +1125,10 @@
     const sink = $("audioSink");
 
     // Minha própria tela (prévia sem áudio)
-    // Quem compartilha não vê a própria tela aqui: evita o "espelho infinito" e economiza memória.
+    // Prévia da minha própria tela (sem som).
     if (screenStream) {
       keep.add(screenStream.id);
-      if (!mediaEls.has(screenStream.id)) {
-        const t = document.createElement("div");
-        t.className = "tile mine";
-        const p = document.createElement("p");
-        p.textContent = "Você está compartilhando a tela. Para não aparecer o efeito de espelho, escolha a janela do jogo em vez da tela inteira.";
-        const stop = document.createElement("button");
-        stop.type = "button";
-        stop.textContent = "Parar de compartilhar";
-        stop.addEventListener("click", () => stopShare(true));
-        t.append(p, stop);
-        stage.append(t);
-        mediaEls.set(screenStream.id, t);
-      }
+      ensureTile(screenStream, { id: myId, name: "Você" }, true);
     }
 
     for (const [peerId, streams] of remoteStreams) {
@@ -1208,6 +1196,14 @@
       vol.setAttribute("aria-label", "Volume da tela de " + user.name);
       vol.addEventListener("input", () => { v.volume = vol.value / 100; v.muted = vol.value === "0"; });
       tools.append(vol);
+    }
+    if (isMine) {
+      const stop = document.createElement("button");
+      stop.className = "stop-share";
+      stop.textContent = "Parar";
+      stop.title = "Parar de compartilhar";
+      stop.addEventListener("click", () => stopShare(true));
+      tools.append(stop);
     }
     const fs = document.createElement("button");
     fs.innerHTML = svg("i-expand");
