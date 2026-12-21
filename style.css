@@ -243,6 +243,9 @@ body.shake #app, body.shake #lobby { animation: shake .8s ease-in-out; }
 .tile.mine { place-items: center; align-content: center; gap: 12px; padding: 20px; min-height: 120px; text-align: center; background: var(--panel2); }
 .tile.mine p { margin: 0; color: var(--soft); max-width: 440px; }
 .tile .tools .stop-share { width: auto; padding: 0 12px; background: var(--danger); color: #fff; font-weight: 600; }
+.tile .tools .hide-prev { background: #000b; }
+.mine-row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.danger-btn { background: var(--danger); color: #fff; font-weight: 600; }
 .tile .unmute { position: absolute; inset: auto auto 50% 50%; transform: translate(-50%, 50%); background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 
 /* Chat */

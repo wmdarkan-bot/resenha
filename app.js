@@ -18,6 +18,7 @@
   const boosts = new Map();         // streamId -> ganho acima de 100%
   const myMsgs = new Set();         // ids das minhas mensagens
   let loadingHistory = false;
+  let hidePreview = false;          // esconde a prévia da minha tela (evita o espelho infinito)
   let rawMic = null, micSrc = null, gateNode = null, gateReady = false;
 
   // Preferências guardadas neste navegador.
@@ -1125,10 +1126,32 @@
     const sink = $("audioSink");
 
     // Minha própria tela (prévia sem áudio)
-    // Prévia da minha própria tela (sem som).
+    // Prévia da minha própria tela (sem som). Com a tela inteira compartilhada ela fica escondida,
+    // senão a prévia aparece dentro da própria tela e vira um espelho infinito para todo mundo.
     if (screenStream) {
       keep.add(screenStream.id);
-      ensureTile(screenStream, { id: myId, name: "Você" }, true);
+      if (!hidePreview) ensureTile(screenStream, { id: myId, name: "Você" }, true);
+      else if (!mediaEls.has(screenStream.id)) {
+        const t = document.createElement("div");
+        t.className = "tile mine";
+        const p = document.createElement("p");
+        p.textContent = "Você está compartilhando a tela inteira. Sua prévia foi escondida para não criar o efeito de espelho; seus amigos continuam vendo normalmente.";
+        const row = document.createElement("div");
+        row.className = "mine-row";
+        const show = document.createElement("button");
+        show.type = "button";
+        show.textContent = "Mostrar prévia mesmo assim";
+        show.addEventListener("click", () => setPreview(false));
+        const stop = document.createElement("button");
+        stop.type = "button";
+        stop.className = "danger-btn";
+        stop.textContent = "Parar de compartilhar";
+        stop.addEventListener("click", () => stopShare(true));
+        row.append(show, stop);
+        t.append(p, row);
+        stage.append(t);
+        mediaEls.set(screenStream.id, t);
+      }
     }
 
     for (const [peerId, streams] of remoteStreams) {
@@ -1198,6 +1221,11 @@
       tools.append(vol);
     }
     if (isMine) {
+      const hide = document.createElement("button");
+      hide.className = "stop-share hide-prev";
+      hide.textContent = "Esconder prévia";
+      hide.addEventListener("click", () => setPreview(true));
+      tools.append(hide);
       const stop = document.createElement("button");
       stop.className = "stop-share";
       stop.textContent = "Parar";
@@ -1720,9 +1748,13 @@ registerProcessor("resenha-gate", Gate);`;
       return;
     }
     const vt = screenStream.getVideoTracks()[0];
+    hidePreview = false;
     if (vt) {
       try { vt.contentHint = "motion"; } catch {}
       vt.addEventListener("ended", () => stopShare(true));
+      // Tela inteira (ou a aba do navegador) = espelho infinito: esconde a prévia sozinho.
+      const surf = vt.getSettings?.().displaySurface;
+      hidePreview = surf === "monitor" || surf === "browser";
     }
     if (!screenStream.getAudioTracks().length) toast("Compartilhando sem o áudio do jogo. Para incluir, marque “compartilhar áudio” ao escolher.", 6000);
     syncAllPeers();
@@ -1730,6 +1762,14 @@ registerProcessor("resenha-gate", Gate);`;
     renderControls();
     renderMedia();
   });
+
+  function setPreview(hidden) {
+    hidePreview = hidden;
+    if (!screenStream) return;
+    mediaEls.get(screenStream.id)?.remove();
+    mediaEls.delete(screenStream.id);
+    renderMedia();
+  }
 
   function stopShare(notify) {
     if (!screenStream) return;
