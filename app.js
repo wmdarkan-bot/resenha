@@ -14,6 +14,7 @@
   const volumes = new Map();        // peerId -> volume 0..1
   let micStream = null, screenStream = null;
   let inVoice = false, muted = false, deafened = false;
+  let myChannel = null, channels = [];
   let audioCtx = null;
   const analysers = new Map();      // chave (peerId ou "me") -> { an, data, src, streamId }
   const speaking = new Set();
@@ -56,6 +57,8 @@
     if (!myName || !roomName) return;
     try { localStorage.setItem("resenha-nome", myName); } catch {}
     $("joinError").textContent = "";
+    ensureCtx(); // libera o som de alerta (o navegador exige um clique antes)
+    try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch {}
     try {
       const cfg = await fetch("/config").then((r) => r.json());
       if (cfg?.iceServers?.length) iceServers = cfg.iceServers;
@@ -124,6 +127,7 @@
     myId = res.me.id;
     roomName = res.room;
     setToken(res.token);
+    channels = res.channels || [];
     setUsers(res.users);
     if (!wasJoined) {
       showApp();
@@ -134,7 +138,7 @@
       toast("Reconectado");
     }
     for (const u of res.users) if (u.id !== myId) getPeer(u.id);
-    if (inVoice) sendState();
+    if (inVoice) { if (channels.some((c) => c.id === myChannel)) sendState(); else leaveVoice(); }
   }
 
   // Sai da sala só deste lado (depois de ser removido ou se a sala recusar a volta).
@@ -223,13 +227,80 @@
 
   function renderMembers() {
     const all = [...users.values()];
-    const voice = all.filter((u) => u.inVoice);
-    const chat = all.filter((u) => !u.inVoice);
-    $("voiceCount").textContent = voice.length ? `— ${voice.length}` : "";
+    const amHost = !!users.get(myId)?.isHost;
+    const box = $("channelList");
+    box.innerHTML = "";
+    for (const ch of channels) {
+      const inCh = all.filter((u) => u.channel === ch.id);
+      const sec = document.createElement("div");
+      sec.className = "channel" + (ch.id === myChannel ? " active" : "");
+      const head = document.createElement("div");
+      head.className = "ch-head";
+      const btn = document.createElement("button");
+      btn.className = "ch-join";
+      btn.innerHTML = svg("i-vol");
+      const label = document.createElement("span");
+      label.className = "ch-name";
+      label.textContent = ch.name;
+      btn.append(label);
+      if (inCh.length) {
+        const c = document.createElement("span");
+        c.className = "ch-count";
+        c.textContent = inCh.length;
+        btn.append(c);
+      }
+      btn.title = ch.id === myChannel ? "Você está neste canal" : "Entrar no canal " + ch.name;
+      btn.addEventListener("click", () => joinChannel(ch.id));
+      head.append(btn);
+      if (amHost && channels.length > 1) {
+        const del = document.createElement("button");
+        del.className = "ch-del";
+        del.textContent = "×";
+        del.title = "Apagar o canal " + ch.name;
+        del.setAttribute("aria-label", del.title);
+        del.addEventListener("click", () => {
+          if (del.dataset.armed) { socket.emit("channel-remove", ch.id); return; }
+          del.dataset.armed = "1";
+          del.textContent = "Apagar?";
+          setTimeout(() => { if (del.isConnected) { delete del.dataset.armed; del.textContent = "×"; } }, 3000);
+        });
+        head.append(del);
+      }
+      sec.append(head);
+      if (inCh.length) {
+        const ul = document.createElement("ul");
+        ul.className = "members";
+        fillList(ul, inCh, true);
+        sec.append(ul);
+      }
+      box.append(sec);
+    }
+    $("addChannel").hidden = !amHost;
+    const chat = all.filter((u) => !u.channel);
     $("chatCount").textContent = chat.length ? `— ${chat.length}` : "";
-    fillList($("voiceList"), voice, true);
     fillList($("chatList"), chat, false);
   }
+
+  // ---------- Canais de voz ----------
+  function setChannels(list) {
+    channels = list || [];
+    if (myChannel && !channels.some((c) => c.id === myChannel)) leaveVoice();
+    renderMembers();
+    renderControls();
+  }
+  socket.on("channels", setChannels);
+  socket.on("channel-closed", () => {
+    if (inVoice) leaveVoice();
+    toast("O canal em que você estava foi apagado pelo dono.", 4000);
+  });
+  $("addChannel").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const i = $("channelName");
+    const n = i.value.trim();
+    if (!n) return;
+    socket.emit("channel-add", n);
+    i.value = "";
+  });
   function fillList(ul, list, isVoice) {
     ul.innerHTML = "";
     if (!list.length) {
@@ -264,6 +335,19 @@
       if (u.muted || u.deafened) icons.insertAdjacentHTML("beforeend", svg("i-mic-off", "off"));
       if (u.deafened) icons.insertAdjacentHTML("beforeend", svg("i-head-off", "off"));
       li.append(icons);
+      // Chamar a atenção dessa pessoa.
+      if (u.id !== myId) {
+        const nudge = document.createElement("button");
+        nudge.className = "nudge";
+        nudge.innerHTML = svg("i-bell");
+        nudge.title = "Chamar a atenção de " + u.name;
+        nudge.setAttribute("aria-label", nudge.title);
+        nudge.addEventListener("click", (e) => {
+          e.stopPropagation();
+          socket.emit("nudge", u.id);
+        });
+        li.append(nudge);
+      }
       // O dono pode remover alguém (clique duas vezes para confirmar).
       if (users.get(myId)?.isHost && u.id !== myId) {
         const kick = document.createElement("button");
@@ -280,7 +364,7 @@
         li.append(kick);
       }
       // Volume individual (clique no nome de quem está na voz).
-      if (isVoice && u.id !== myId && inVoice) {
+      if (isVoice && u.id !== myId && inVoice && u.channel === myChannel) {
         li.style.cursor = "pointer";
         li.title = "Clique para ajustar o volume";
         li.addEventListener("click", (e) => {
@@ -471,6 +555,59 @@
   $("menuBtn").addEventListener("click", () => $("app").classList.toggle("menu-open"));
   $("main").addEventListener("click", (e) => { if (!e.target.closest("#menuBtn")) $("app").classList.remove("menu-open"); });
 
+  // ---------- Chamar atenção ----------
+  $("nudgeAllBtn").addEventListener("click", () => socket.emit("nudge", null));
+  socket.on("nudge-wait", (s) => toast(`Calma! Espere ${s}s para chamar de novo.`));
+  socket.on("nudge", ({ name, all }) => {
+    const msg = all ? `${name} está chamando a atenção de todo mundo!` : `${name} está chamando sua atenção!`;
+    toast(msg, 4000);
+    shake();
+    alertSound();
+    try { navigator.vibrate?.([200, 100, 200]); } catch {}
+    if (document.hidden) {
+      flashTitle(`🔔 ${name} chamou você!`);
+      try {
+        if (Notification.permission === "granted") {
+          const n = new Notification("Resenha", { body: msg, tag: "resenha-alerta" });
+          n.onclick = () => { window.focus(); n.close(); };
+        }
+      } catch {}
+    }
+  });
+  function shake() {
+    const b = document.body;
+    b.classList.remove("shake");
+    void b.offsetWidth; // reinicia a animação
+    b.classList.add("shake");
+    setTimeout(() => b.classList.remove("shake"), 900);
+  }
+  function alertSound() {
+    const ctx = ensureCtx();
+    if (!ctx) return;
+    try {
+      const t0 = ctx.currentTime + 0.02;
+      for (const [dt, f] of [[0, 988], [0.16, 1319], [0.42, 988], [0.58, 1319]]) {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = "triangle"; o.frequency.value = f;
+        g.gain.setValueAtTime(0.0001, t0 + dt);
+        g.gain.exponentialRampToValueAtTime(0.3, t0 + dt + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + dt + 0.15);
+        o.connect(g); g.connect(ctx.destination);
+        o.start(t0 + dt); o.stop(t0 + dt + 0.16);
+      }
+    } catch {}
+  }
+  let titleTimer = null;
+  const baseTitle = () => (joined ? roomName + " · Resenha" : "Resenha");
+  function flashTitle(text) {
+    clearInterval(titleTimer);
+    let on = false;
+    titleTimer = setInterval(() => { document.title = (on = !on) ? text : baseTitle(); }, 900);
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && titleTimer) { clearInterval(titleTimer); titleTimer = null; document.title = baseTitle(); }
+  });
+
   // ---------- WebRTC (negociação "perfeita") ----------
   function getPeer(id) {
     if (id === myId) return null;
@@ -540,8 +677,10 @@
     const p = peers.get(id);
     if (!p || p.pc.signalingState === "closed") return;
     const u = users.get(id);
-    const wantMic = !!(micStream && inVoice && u?.inVoice);
-    const wantScreen = !!screenStream;
+    // Áudio e tela só vão para quem está no mesmo canal de voz.
+    const same = !!(myChannel && u?.channel === myChannel);
+    const wantMic = !!(micStream && same);
+    const wantScreen = !!(screenStream && same);
     if (wantMic && !p.mic.length) p.mic = micStream.getTracks().map((t) => p.pc.addTrack(t, micStream));
     if (!wantMic && p.mic.length) { p.mic.forEach((s) => { try { p.pc.removeTrack(s); } catch {} }); p.mic = []; }
     if (wantScreen && !p.screen.length) {
@@ -584,7 +723,7 @@
       for (const stream of streams.values()) {
         const isScreen = stream.id === u.screenStreamId || stream.getVideoTracks().length > 0;
         if (isScreen) {
-          if (!u.sharing || !stream.getVideoTracks().length) continue;
+          if (!u.sharing || u.channel !== myChannel || !stream.getVideoTracks().length) continue;
           keep.add(stream.id);
           ensureTile(stream, u, false);
         } else {
@@ -708,6 +847,10 @@
       const talking = Math.sqrt(sum / data.length) > 0.035 && !(u?.muted || u?.deafened) && !(key === "me" && muted);
       if (talking !== speaking.has(uid)) { talking ? speaking.add(uid) : speaking.delete(uid); changed = true; }
     }
+    // Quem saiu da voz para de aparecer como "falando".
+    for (const uid of [...speaking]) {
+      if (!analysers.has(uid === myId ? "me" : uid)) { speaking.delete(uid); changed = true; }
+    }
     if (changed) {
       document.querySelectorAll(".avatar[data-uid]").forEach((a) => a.classList.toggle("speaking", speaking.has(a.dataset.uid)));
     }
@@ -716,7 +859,7 @@
   // ---------- Controles de voz ----------
   function sendState() {
     socket.emit("state", {
-      inVoice, muted, deafened,
+      channel: myChannel, muted, deafened,
       sharing: !!screenStream,
       micStreamId: micStream?.id || null,
       screenStreamId: screenStream?.id || null,
@@ -724,6 +867,8 @@
   }
   function renderControls() {
     $("joinVoiceBtn").hidden = inVoice;
+    const ch = channels.find((c) => c.id === myChannel);
+    $("voiceChName").textContent = ch ? "Voz conectada · " + ch.name : "Voz conectada";
     $("voiceControls").hidden = !inVoice;
     $("voiceStatus").hidden = !inVoice;
     const mb = $("muteBtn"), db = $("deafBtn"), sb = $("shareBtn");
@@ -737,10 +882,13 @@
     sb.title = screenStream ? "Parar de compartilhar" : "Compartilhar tela/jogo";
   }
 
-  $("joinVoiceBtn").addEventListener("click", async () => {
+  // "Entrar na voz" leva para o primeiro canal (Geral).
+  $("joinVoiceBtn").addEventListener("click", () => { if (channels[0]) joinChannel(channels[0].id); });
+
+  async function startMic() {
     if (!navigator.mediaDevices?.getUserMedia) {
       toast("Seu navegador não liberou o microfone. Use HTTPS ou localhost.", 5000);
-      return;
+      return false;
     }
     ensureCtx();
     try {
@@ -749,17 +897,31 @@
       });
     } catch (err) {
       toast("Não consegui acessar o microfone: " + (err.name === "NotAllowedError" ? "permissão negada." : err.message), 5000);
-      return;
+      return false;
     }
-    inVoice = true;
     micStream.getAudioTracks().forEach((t) => (t.enabled = !muted && !deafened));
     watchSpeaking("me", micStream);
+    return true;
+  }
+
+  // Entra num canal de voz, ou troca de canal se já estiver em outro.
+  let joiningChannel = false;
+  async function joinChannel(id) {
+    if (id === myChannel || joiningChannel) return;
+    if (!micStream) {
+      joiningChannel = true;
+      const ok = await startMic();
+      joiningChannel = false;
+      if (!ok) return;
+    }
+    myChannel = id;
+    inVoice = true;
     sendState();
     renderControls();
     syncAllPeers();
     applyVolumes();
     renderMembers();
-  });
+  }
 
   function leaveVoice() {
     stopShare(false);
@@ -768,6 +930,7 @@
     const me = analysers.get("me");
     if (me) { try { me.src.disconnect(); } catch {} analysers.delete("me"); }
     inVoice = false;
+    myChannel = null;
     syncAllPeers();
     sendState();
     renderControls();

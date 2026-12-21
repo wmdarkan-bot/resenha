@@ -10,6 +10,10 @@ const MAX_HISTORY = 150;      // mensagens guardadas por sala (só na memória)
 const MAX_USERS = 12;         // limite por sala (conexão P2P em malha)
 const MAX_MSG_LEN = 2000;
 const MAX_PENDING = 10;       // pessoas esperando na porta
+const MAX_CHANNELS = 20;      // canais de voz por sala
+const DEFAULT_CHANNELS = [
+  ["geral", "Geral"], ["cs2", "Counter-Strike 2"], ["lol", "League of Legends"],
+].map(([id, name]) => ({ id, name }));
 
 const app = express();
 const server = http.createServer(app);
@@ -46,7 +50,7 @@ const COLORS = ["#ff6b6b", "#feca57", "#48dbfb", "#1dd1a1", "#ff9ff3", "#54a0ff"
 
 function publicUser(u, room) {
   return {
-    id: u.id, name: u.name, color: u.color, isHost: room.hostId === u.id,
+    id: u.id, name: u.name, color: u.color, isHost: room.hostId === u.id, channel: u.channel,
     inVoice: u.inVoice, muted: u.muted, deafened: u.deafened,
     sharing: u.sharing, micStreamId: u.micStreamId, screenStreamId: u.screenStreamId,
   };
@@ -81,7 +85,7 @@ function admit(socket, roomName, name, token) {
   const color = COLORS.find((c) => !used.has(c)) || COLORS[room.users.size % COLORS.length];
   const user = {
     id: socket.id, name, color,
-    inVoice: false, muted: false, deafened: false, sharing: false,
+    channel: null, inVoice: false, muted: false, deafened: false, sharing: false,
     micStreamId: null, screenStreamId: null,
   };
   if (!room.hostId) room.hostId = socket.id;
@@ -97,7 +101,7 @@ function admit(socket, roomName, name, token) {
   if (room.hostId === socket.id) sendKnocks(roomName);
   return {
     ok: true, room: roomName, token, me: publicUser(user, room),
-    users: userList(room), history: room.history,
+    users: userList(room), history: room.history, channels: room.channels,
   };
 }
 
@@ -114,7 +118,10 @@ io.on("connection", (socket) => {
     let roomObj = rooms.get(r);
     if (!roomObj) {
       // Sala nova: quem cria vira o dono.
-      roomObj = { users: new Map(), history: [], hostId: null, pending: new Map(), tokens: new Map() };
+      roomObj = {
+        users: new Map(), history: [], hostId: null, pending: new Map(), tokens: new Map(),
+        channels: DEFAULT_CHANNELS.map((c) => ({ ...c })),
+      };
       rooms.set(r, roomObj);
       return ack(admit(socket, r, n, null));
     }
@@ -184,19 +191,75 @@ io.on("connection", (socket) => {
     if (user) socket.to(socket.data.room).emit("typing", { id: user.id, name: user.name });
   });
 
-  // Estado de voz/tela do usuário.
+  // Chamar atenção (tremer a tela + som), com intervalo para não virar spam.
+  socket.on("nudge", (to) => {
+    const room = currentRoom();
+    const user = room?.users.get(socket.id);
+    if (!user) return;
+    const now = Date.now();
+    const wait = 8000 - (now - (socket.data.lastNudge || 0));
+    if (wait > 0) { socket.emit("nudge-wait", Math.ceil(wait / 1000)); return; }
+    const r = socket.data.room;
+    const payload = { id: user.id, name: user.name, color: user.color };
+    if (to && to !== socket.id && room.users.has(to)) {
+      socket.data.lastNudge = now;
+      io.to(to).emit("nudge", payload);
+      sys(r, `${user.name} chamou a atenção de ${room.users.get(to).name}`);
+    } else if (!to && room.users.size > 1) {
+      socket.data.lastNudge = now;
+      socket.to(r).emit("nudge", { ...payload, all: true });
+      sys(r, `${user.name} chamou a atenção de todo mundo`);
+    }
+  });
+
+  // Dono cria e apaga canais de voz.
+  socket.on("channel-add", (name) => {
+    if (!isHost()) return;
+    const room = currentRoom();
+    const n = cleanName(String(name || "")).slice(0, 30);
+    if (!n || room.channels.length >= MAX_CHANNELS) return;
+    if (room.channels.some((c) => c.name.toLowerCase() === n.toLowerCase())) return;
+    room.channels.push({ id: "c-" + crypto.randomBytes(4).toString("hex"), name: n });
+    io.to(socket.data.room).emit("channels", room.channels);
+    sys(socket.data.room, `Canal de voz "${n}" criado`);
+  });
+  socket.on("channel-remove", (id) => {
+    if (!isHost()) return;
+    const room = currentRoom();
+    const r = socket.data.room;
+    const ch = room.channels.find((c) => c.id === id);
+    if (!ch || room.channels.length <= 1) return;
+    room.channels = room.channels.filter((c) => c !== ch);
+    for (const u of room.users.values()) {
+      if (u.channel !== ch.id) continue;
+      u.channel = null; u.inVoice = false; u.sharing = false;
+      io.to(u.id).emit("channel-closed");
+    }
+    io.to(r).emit("channels", room.channels);
+    broadcastUsers(r);
+    sys(r, `Canal de voz "${ch.name}" apagado`);
+  });
+
+  // Estado de voz/tela do usuário (inclui o canal de voz em que está).
   socket.on("state", (patch = {}) => {
-    const user = currentRoom()?.users.get(socket.id);
+    const room = currentRoom();
+    const user = room?.users.get(socket.id);
     if (!user) return;
     const r = socket.data.room;
-    const before = { inVoice: user.inVoice, sharing: user.sharing };
-    for (const k of ["inVoice", "muted", "deafened", "sharing"]) if (k in patch) user[k] = !!patch[k];
+    const before = { channel: user.channel, sharing: user.sharing };
+    if ("channel" in patch) {
+      const ch = patch.channel && room.channels.find((c) => c.id === patch.channel);
+      user.channel = ch ? ch.id : null;
+    }
+    user.inVoice = !!user.channel;
+    for (const k of ["muted", "deafened", "sharing"]) if (k in patch) user[k] = !!patch[k];
     for (const k of ["micStreamId", "screenStreamId"]) {
       if (k in patch) user[k] = patch[k] ? String(patch[k]).slice(0, 100) : null;
     }
     broadcastUsers(r);
-    if (!before.inVoice && user.inVoice) sys(r, `${user.name} entrou na voz`);
-    if (before.inVoice && !user.inVoice) sys(r, `${user.name} saiu da voz`);
+    const chName = (id) => room.channels.find((c) => c.id === id)?.name || "um canal";
+    if (user.channel && user.channel !== before.channel) sys(r, `${user.name} entrou no canal ${chName(user.channel)}`);
+    if (!user.channel && before.channel) sys(r, `${user.name} saiu da voz`);
     if (!before.sharing && user.sharing) sys(r, `${user.name} começou a compartilhar a tela`);
   });
 

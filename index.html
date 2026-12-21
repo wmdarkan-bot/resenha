@@ -25,6 +25,7 @@
   <symbol id="i-vol" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 9h4l5-4v14l-5-4H4zM17 9a4 4 0 0 1 0 6"/></symbol>
   <symbol id="i-send" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 12l16-8-6 16-2-7z"/></symbol>
   <symbol id="i-crown" viewBox="0 0 24 24"><path fill="currentColor" d="M3 7l4.5 4L12 4l4.5 7L21 7l-2 12H5z"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4zM10 21h4"/></symbol>
   <symbol id="i-menu" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/></symbol>
 </svg>
 
@@ -63,15 +64,19 @@
     </header>
 
     <section class="side-section">
-      <h3>Na voz <span id="voiceCount" class="count"></span></h3>
-      <ul id="voiceList" class="members"></ul>
+      <h3>Canais de voz</h3>
+      <div id="channelList"></div>
+      <form id="addChannel" class="add-channel" hidden>
+        <input id="channelName" maxlength="30" placeholder="Novo canal (ex.: Rocket League)" aria-label="Nome do novo canal de voz">
+        <button class="icon-only" title="Criar canal" aria-label="Criar canal">+</button>
+      </form>
       <h3>Só no chat <span id="chatCount" class="count"></span></h3>
       <ul id="chatList" class="members"></ul>
     </section>
 
     <footer id="voicePanel">
       <div id="voiceStatus" class="voice-status" hidden>
-        <span class="dot"></span><span>Voz conectada</span>
+        <span class="dot"></span><span id="voiceChName">Voz conectada</span>
       </div>
       <button id="joinVoiceBtn" class="primary wide"><svg><use href="#i-head"/></svg>Entrar na voz</button>
       <div id="voiceControls" class="controls" hidden>
@@ -95,6 +100,7 @@
       <div id="typing" class="typing"></div>
       <form id="chatForm">
         <textarea id="chatInput" rows="1" maxlength="2000" placeholder="Mande uma mensagem ou cole um link de vídeo"></textarea>
+        <button type="button" id="nudgeAllBtn" class="icon-only" title="Chamar a atenção de todos" aria-label="Chamar a atenção de todos"><svg><use href="#i-bell"/></svg></button>
         <button class="primary icon-only" title="Enviar"><svg><use href="#i-send"/></svg></button>
       </form>
     </div>

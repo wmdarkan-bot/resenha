@@ -65,7 +65,39 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent); }
 .members .kick { min-height: 28px; padding: 0 8px; font-size: 12px; background: transparent; color: var(--soft); opacity: 0; }
 .members li:hover .kick, .members .kick:focus-visible, .members .kick[data-armed] { opacity: 1; }
 .members .kick:hover, .members .kick[data-armed] { background: var(--danger); color: #fff; }
-@media (hover: none) { .members .kick { opacity: 1; } }
+.members .nudge { min-height: 28px; width: 28px; padding: 0; background: transparent; color: var(--soft); opacity: 0; }
+.members .nudge svg { width: 16px; height: 16px; }
+.members li:hover .nudge, .members .nudge:focus-visible { opacity: 1; }
+.members .nudge:hover { background: var(--warn); color: #111; }
+@media (hover: none) { .members .kick, .members .nudge { opacity: 1; } }
+
+/* Canais de voz */
+.channel { margin: 0 0 2px; }
+.ch-head { display: flex; align-items: center; gap: 4px; }
+.ch-join { flex: 1; justify-content: flex-start; gap: 8px; background: transparent; color: var(--soft); min-height: 36px; padding: 0 8px; font-weight: 500; }
+.ch-join svg { width: 18px; height: 18px; }
+.ch-join .ch-name { flex: 1; text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-join .ch-count { font-size: 11px; font-weight: 700; background: var(--panel2); color: var(--ink); border-radius: 10px; padding: 0 7px; }
+.ch-join:hover { color: var(--ink); background: var(--panel2); }
+.channel.active .ch-join { background: var(--panel2); color: var(--accent); font-weight: 600; }
+.channel .members { padding-inline-start: 16px; }
+.ch-del { min-height: 32px; min-width: 32px; padding: 0 6px; background: transparent; color: var(--soft); opacity: 0; font-size: 13px; }
+.ch-head:hover .ch-del, .ch-del:focus-visible, .ch-del[data-armed] { opacity: 1; }
+.ch-del:hover, .ch-del[data-armed] { background: var(--danger); color: #fff; }
+@media (hover: none) { .ch-del { opacity: 1; } }
+.add-channel { display: flex; gap: 6px; padding: 4px 8px 8px; }
+.add-channel input { padding: 7px 10px; }
+.add-channel button { min-height: 38px; width: 38px; font-size: 20px; }
+
+/* Chamar atenção: a tela treme */
+@keyframes shake {
+  0%, 100% { transform: translate(0, 0); }
+  10%, 50%, 90% { transform: translate(-12px, 3px) rotate(-0.5deg); }
+  30%, 70% { transform: translate(12px, -3px) rotate(0.5deg); }
+  20%, 60% { transform: translate(-7px, -4px); }
+  40%, 80% { transform: translate(7px, 4px); }
+}
+body.shake #app, body.shake #lobby { animation: shake .8s ease-in-out; }
 
 /* App */
 #app { height: 100%; display: grid; grid-template-columns: 270px minmax(0, 1fr); }
@@ -146,4 +178,7 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent); }
   #stage { height: 40%; }
   #messages { padding: 12px; }
 }
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+  body.shake #app { outline: 4px solid var(--warn); outline-offset: -4px; }
+}

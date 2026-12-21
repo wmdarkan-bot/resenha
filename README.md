@@ -8,6 +8,8 @@ Salas de chat, voz e compartilhamento de tela pra jogar com os amigos. Seus amig
 - **Só entra quem você deixar**: quem cria a sala é o dono (coroa). Quem abre o link fica esperando na porta até o dono clicar em **Permitir**. Quem já foi aceito volta direto se a conexão cair. O dono pode **Remover** alguém a qualquer momento, e aí a pessoa precisa pedir de novo. Se o dono sair, a coroa passa para quem está há mais tempo na sala.
 - **Chat em tempo real** com aviso de "fulano está digitando…".
 - **Links de vídeo tocam no chat**: YouTube (inclusive Shorts e `?t=` com o tempo), Twitch (canal, VOD e clipe), Vimeo, Streamable, arquivos `.mp4`/`.webm` e imagens (`.png`, `.jpg`, `.gif`, `.webp`).
+- **Chamar atenção**: o sininho ao lado do nome de alguém faz a tela do Resenha dessa pessoa tremer e tocar um alerta. Se a aba estiver em segundo plano, o título pisca e aparece uma notificação do sistema. O sininho ao lado do "enviar" chama todo mundo. Dá pra chamar de novo a cada 8 segundos.
+- **Canais de voz por jogo**: Geral, Counter-Strike 2 e League of Legends. É só clicar para entrar ou trocar de canal. Cada canal só ouve e só vê a tela de quem está nele. O dono da sala pode criar canais novos e apagar os que não usa.
 - **Voz** com mutar (Ctrl+M), desligar o som de todos, volume individual (clique no nome da pessoa) e destaque em quem está falando.
 - **Compartilhar tela ou jogo** em até 1080p/60fps, com o som do jogo (Chrome/Edge). Quem está só no chat também consegue assistir. Dá pra abrir em tela cheia com duplo clique.
 
