@@ -470,6 +470,14 @@ io.on("connection", (socket) => {
   });
 });
 
+// Robô que mantém o servidor acordado: a cada 10 minutos ele acessa o próprio endereço público,
+// assim o plano grátis do Render não "dorme" e as salas não somem. Desligue com KEEP_AWAKE=0.
+const SELF_URL = process.env.RENDER_EXTERNAL_URL;
+if (SELF_URL && process.env.KEEP_AWAKE !== "0") {
+  setInterval(() => { fetch(SELF_URL + "/healthz").catch(() => {}); }, 10 * 60 * 1000);
+  console.log("Robô acordado ligado: " + SELF_URL + "/healthz a cada 10 minutos");
+}
+
 server.listen(PORT, () => {
   console.log(`Resenha rodando em http://localhost:${PORT}`);
 });

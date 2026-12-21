@@ -67,7 +67,7 @@ No Render, em **Environment**, crie a variável `ADMIN_KEY` com uma senha que s�
 - Quem não tem a chave só consegue entrar em salas que você já abriu, e ainda precisa ser aceito pelo dono.
 - Se você entrar com a chave numa sala que já está aberta, entra direto e assume a coroa.
 - A sala que você abre **fica aberta mesmo vazia**, até você clicar em **Fechar sala** (só aparece para o administrador). Quem você já aceitou entra direto; quem é novo só consegue pedir para entrar quando alguém da sala está online.
-- Atenção: no plano grátis do Render, se ninguém acessar o site por 15 minutos o servidor dorme e esquece as salas. Para evitar, use um serviço gratuito como o UptimeRobot acessando `https://SEU-APP.onrender.com/healthz` a cada 10 minutos, ou o plano pago do Render.
+- O servidor tem um **robô que o mantém acordado**: a cada 10 minutos ele acessa o próprio endereço, então o plano grátis do Render não dorme e as salas não somem. Para desligar, crie a variável `KEEP_AWAKE` com o valor `0`. Ligado o mês todo, ele usa cerca de 744 das 750 horas grátis do Render, então funciona para um serviço só.
 - Sem a variável `ADMIN_KEY`, qualquer pessoa pode criar salas.
 
 ## Se algum amigo não conseguir ouvir ou ver a tela
