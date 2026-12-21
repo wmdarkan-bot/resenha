@@ -91,6 +91,7 @@ const COLORS = ["#ff6b6b", "#feca57", "#48dbfb", "#1dd1a1", "#ff9ff3", "#54a0ff"
 function publicUser(u, room) {
   return {
     id: u.id, name: u.name, color: u.color, isHost: room.hostId === u.id, channel: u.channel, status: u.status || null,
+    mod: !!(u.token && room.mods?.has(u.token)),
     inVoice: u.inVoice, muted: u.muted, deafened: u.deafened,
     sharing: u.sharing, micStreamId: u.micStreamId, screenStreamId: u.screenStreamId,
   };
@@ -114,8 +115,13 @@ const sys = (roomName, text) => pushMessage(roomName, { id: newId(), system: tru
 // Mostra ao dono todos que estão esperando na porta.
 function sendKnocks(roomName) {
   const room = rooms.get(roomName);
-  if (!room?.hostId) return;
-  io.to(room.hostId).emit("knocks", [...room.pending].map(([id, name]) => ({ id, name })));
+  if (!room) return;
+  const list = [...room.pending].map(([id, name]) => ({ id, name }));
+  // Dono, administrador e moderadores veem quem está na porta.
+  for (const u of room.users.values()) {
+    const s = io.sockets.sockets.get(u.id);
+    if (u.id === room.hostId || room.mods?.has(u.token) || s?.data.isAdmin) io.to(u.id).emit("knocks", list);
+  }
 }
 
 // Coloca um socket para dentro da sala e devolve os dados iniciais.
@@ -131,6 +137,7 @@ function admit(socket, roomName, name, token, makeHost) {
   if (!room.hostId || makeHost) room.hostId = socket.id;
   if (!token || !room.tokens.has(token)) token = crypto.randomBytes(16).toString("hex");
   room.tokens.set(token, name);
+  user.token = token;
   socket.data.room = roomName;
   socket.data.token = token;
   room.users.set(socket.id, user);
@@ -149,6 +156,11 @@ function admit(socket, roomName, name, token, makeHost) {
 io.on("connection", (socket) => {
   const currentRoom = () => (socket.data.room ? rooms.get(socket.data.room) : null);
   const isHost = () => currentRoom()?.hostId === socket.id;
+  // Pode mover, remover e aceitar pessoas: dono, administrador ou moderador.
+  const canMod = () => {
+    const room = currentRoom();
+    return !!room && (room.hostId === socket.id || !!socket.data.isAdmin || !!room.mods?.has(socket.data.token));
+  };
 
   socket.on("join", ({ room, name, token, adminKey } = {}, ack) => {
     if (typeof ack !== "function" || socket.data.room || socket.data.waiting) return;
@@ -167,7 +179,7 @@ io.on("connection", (socket) => {
       }
       // Sala nova: quem cria vira o dono.
       roomObj = {
-        users: new Map(), history: [], hostId: null, pending: new Map(), tokens: new Map(), images: [], owners: new Map(),
+        users: new Map(), history: [], hostId: null, pending: new Map(), tokens: new Map(), images: [], owners: new Map(), mods: new Set(),
         channels: DEFAULT_CHANNELS.map((c) => ({ ...c })),
         persistent: !!ADMIN_KEY, // sala do administrador fica aberta até ele fechar
       };
@@ -212,7 +224,7 @@ io.on("connection", (socket) => {
 
   // Dono responde a quem bateu na porta.
   socket.on("answer", ({ id, allow } = {}) => {
-    if (!isHost()) return;
+    if (!canMod()) return;
     const r = socket.data.room;
     const room = rooms.get(r);
     if (!room.pending.has(id)) return;
@@ -227,23 +239,38 @@ io.on("connection", (socket) => {
     target.emit("admitted", admit(target, r, name, null));
   });
 
-  // Dono (ou administrador) arrasta quem está na voz para outro canal.
-  socket.on("move", ({ id, channel } = {}) => {
+  // Dono ou administrador dá (ou tira) a permissão de moderador.
+  socket.on("set-mod", ({ id, on } = {}) => {
     if (!isHost() && !socket.data.isAdmin) return;
     const room = currentRoom();
     const u = room?.users.get(id);
+    if (!u || !u.token || id === room.hostId) return;
+    if (on) room.mods.add(u.token); else room.mods.delete(u.token);
+    broadcastUsers(socket.data.room);
+    sys(socket.data.room, on ? `${u.name} agora é moderador(a)` : `${u.name} deixou de ser moderador(a)`);
+    if (on) sendKnocks(socket.data.room); else io.to(id).emit("knocks", []);
+  });
+
+  // Dono, administrador ou moderador arrasta alguém para outro canal.
+  socket.on("move", ({ id, channel } = {}) => {
+    if (!canMod()) return;
+    const room = currentRoom();
+    const u = room?.users.get(id);
     const ch = room?.channels.find((c) => c.id === channel);
-    if (!u || !ch || !u.channel || u.channel === ch.id) return;
+    if (!u || !ch || u.channel === ch.id) return; // quem está só no chat recebe um convite
     io.to(id).emit("moved", { channel: ch.id, by: room.users.get(socket.id)?.name || "O dono" });
   });
 
   // Dono remove alguém da sala (e cancela o acesso salvo dessa pessoa).
   socket.on("kick", (id) => {
-    if (!isHost() || id === socket.id) return;
+    if (!canMod() || id === socket.id) return;
     const target = io.sockets.sockets.get(id);
     if (!target || target.data.room !== socket.data.room) return;
     const room = currentRoom();
-    if (target.data.token) room.tokens.delete(target.data.token);
+    // Ninguém remove o dono nem o administrador; moderador não remove outro moderador.
+    const boss = isHost() || !!socket.data.isAdmin;
+    if (room.hostId === id || target.data.isAdmin || (!boss && room.mods.has(target.data.token))) return;
+    if (target.data.token) { room.tokens.delete(target.data.token); room.mods.delete(target.data.token); }
     const name = room.users.get(id)?.name;
     target.emit("kicked");
     target.data.kicked = true;
@@ -305,7 +332,7 @@ io.on("connection", (socket) => {
     if (i < 0) return;
     const m = room.history[i];
     const mine = room.owners.get(m.id) === socket.data.token;
-    if (m.system || !(mine || isHost() || socket.data.isAdmin)) return;
+    if (m.system || !(mine || canMod())) return;
     room.history.splice(i, 1);
     room.owners.delete(m.id);
     if (m.image) {

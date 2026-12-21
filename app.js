@@ -395,11 +395,85 @@
   }
   socket.on("channels", setChannels);
   socket.on("moved", ({ channel, by }) => {
-    if (!inVoice) return;
     const ch = channels.find((c) => c.id === channel);
-    joinChannel(channel);
-    toast(`${by} moveu você para ${ch ? ch.name : "outro canal"}`, 3500);
+    const name = ch ? ch.name : "outro canal";
+    if (inVoice) {
+      joinChannel(channel);
+      toast(`${by} moveu você para ${name}`, 3500);
+      return;
+    }
+    // Fora da voz: vira um convite, porque o navegador exige um clique para liberar o microfone.
+    const box = $("invites");
+    box.innerHTML = "";
+    const card = document.createElement("div");
+    card.className = "knock";
+    const p = document.createElement("p");
+    const b = document.createElement("strong");
+    b.textContent = by;
+    p.append(b, ` chamou você para o canal ${name}`);
+    const row = document.createElement("div");
+    row.className = "knock-row";
+    const no = document.createElement("button");
+    no.textContent = "Agora não";
+    no.addEventListener("click", () => { box.innerHTML = ""; });
+    const yes = document.createElement("button");
+    yes.className = "primary";
+    yes.textContent = "Entrar";
+    yes.addEventListener("click", () => { box.innerHTML = ""; joinChannel(channel); });
+    row.append(no, yes);
+    card.append(p, row);
+    box.append(card);
+    chime([660, 880]);
   });
+
+  // ---------- Permissões e menu da pessoa ----------
+  const isBoss = () => amAdmin || !!users.get(myId)?.isHost;
+  function canModerate() { return isBoss() || !!users.get(myId)?.mod; }
+  const ctxMenu = $("ctxMenu");
+  function closeCtx() { ctxMenu.hidden = true; ctxMenu.innerHTML = ""; }
+  document.addEventListener("click", (e) => { if (!ctxMenu.hidden && !ctxMenu.contains(e.target)) closeCtx(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !ctxMenu.hidden) closeCtx(); });
+  window.addEventListener("blur", () => { if (!ctxMenu.hidden) closeCtx(); });
+  function openCtx(u, x, y) {
+    ctxMenu.innerHTML = "";
+    const boss = isBoss(), mod = canModerate();
+    const add = (label, fn, cls) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      if (cls) b.className = cls;
+      b.addEventListener("click", (e) => { e.stopPropagation(); fn(b); });
+      ctxMenu.append(b);
+    };
+    const head = (text, cls) => {
+      const d = document.createElement("div");
+      d.className = cls;
+      d.textContent = text;
+      ctxMenu.append(d);
+    };
+    head(u.name, "ctx-title");
+    if (inVoice && u.channel === myChannel) add("Ajustar volume", () => { openVolume.add(u.id); renderMembers(); closeCtx(); });
+    add("Chamar atenção", () => { socket.emit("nudge", u.id); closeCtx(); });
+    if (mod) {
+      head(u.channel ? "Mover para" : "Chamar para o canal", "ctx-sub");
+      for (const ch of channels) {
+        if (ch.id === u.channel) continue;
+        add(ch.name, () => { socket.emit("move", { id: u.id, channel: ch.id }); closeCtx(); }, "ctx-ch");
+      }
+    }
+    if (boss && !u.isHost) add(u.mod ? "Tirar moderador" : "Tornar moderador", () => { socket.emit("set-mod", { id: u.id, on: !u.mod }); closeCtx(); });
+    if (mod && !u.isHost && (boss || !u.mod)) {
+      add("Remover da sala", (b) => {
+        if (b.dataset.armed) { socket.emit("kick", u.id); closeCtx(); return; }
+        b.dataset.armed = "1";
+        b.textContent = "Clique de novo para remover";
+      }, "ctx-danger");
+    }
+    ctxMenu.hidden = false;
+    const r = ctxMenu.getBoundingClientRect();
+    ctxMenu.style.left = Math.max(8, Math.min(x, innerWidth - r.width - 8)) + "px";
+    ctxMenu.style.top = Math.max(8, Math.min(y, innerHeight - r.height - 8)) + "px";
+  }
   socket.on("channel-closed", () => {
     if (inVoice) leaveVoice();
     toast("O canal em que você estava foi apagado pelo dono.", 4000);
@@ -454,6 +528,13 @@
         crown.innerHTML = svg("i-crown");
         li.append(crown);
       }
+      if (u.mod && !u.isHost) {
+        const mb = document.createElement("span");
+        mb.className = "modb";
+        mb.title = "Moderador(a)";
+        mb.innerHTML = svg("i-shield");
+        li.append(mb);
+      }
       if (u.sharing) {
         const live = document.createElement("span");
         live.className = "live";
@@ -465,8 +546,8 @@
       if (u.muted || u.deafened) icons.insertAdjacentHTML("beforeend", svg("i-mic-off", "off"));
       if (u.deafened) icons.insertAdjacentHTML("beforeend", svg("i-head-off", "off"));
       li.append(icons);
-      // Dono/administrador pode arrastar quem está na voz para outro canal.
-      if (isVoice && u.id !== myId && (amAdmin || users.get(myId)?.isHost)) {
+      // Dono, administrador ou moderador pode arrastar a pessoa para um canal.
+      if (u.id !== myId && canModerate()) {
         li.draggable = true;
         li.classList.add("can-drag");
         li.addEventListener("dragstart", (e) => {
@@ -489,25 +570,25 @@
         });
         li.append(nudge);
       }
-      // O dono pode remover alguém (clique duas vezes para confirmar).
-      if (users.get(myId)?.isHost && u.id !== myId) {
-        const kick = document.createElement("button");
-        kick.className = "kick";
-        kick.textContent = "Remover";
-        kick.title = "Remover " + u.name + " da sala";
-        kick.addEventListener("click", (e) => {
+      // Menu da pessoa: botão "⋯" ou botão direito no nome.
+      if (u.id !== myId) {
+        const more = document.createElement("button");
+        more.className = "more";
+        more.textContent = "⋯";
+        more.title = "Mais opções";
+        more.setAttribute("aria-label", "Mais opções para " + u.name);
+        more.addEventListener("click", (e) => {
           e.stopPropagation();
-          if (kick.dataset.armed) { socket.emit("kick", u.id); return; }
-          kick.dataset.armed = "1";
-          kick.textContent = "Confirmar?";
-          setTimeout(() => { if (kick.isConnected) { delete kick.dataset.armed; kick.textContent = "Remover"; } }, 3000);
+          const r = more.getBoundingClientRect();
+          openCtx(u, r.left, r.bottom + 4);
         });
-        li.append(kick);
+        li.append(more);
+        li.addEventListener("contextmenu", (e) => { e.preventDefault(); openCtx(u, e.clientX, e.clientY); });
       }
       // Volume individual (clique no nome de quem está na voz).
       if (isVoice && u.id !== myId && inVoice && u.channel === myChannel) {
         li.style.cursor = "pointer";
-        li.title = "Clique (ou botão direito) para ajustar o volume de " + u.name;
+        li.title = "Clique para ajustar o volume de " + u.name;
         const toggleVol = (e) => {
           if (e.target.tagName === "INPUT") return;
           e.preventDefault();
@@ -515,7 +596,6 @@
           renderMembers();
         };
         li.addEventListener("click", toggleVol);
-        li.addEventListener("contextmenu", toggleVol);
         if (openVolume.has(u.id)) {
           li.classList.add("has-vol");
           const r = document.createElement("input");
@@ -639,7 +719,7 @@
       ed.addEventListener("click", () => startEdit(li));
       tools.append(ed);
     }
-    if (mine || amAdmin || users.get(myId)?.isHost) {
+    if (mine || canModerate()) {
       const del = document.createElement("button");
       del.type = "button";
       del.textContent = "Apagar";

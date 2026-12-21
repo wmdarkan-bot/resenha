@@ -19,7 +19,9 @@ Salas de chat, voz e compartilhamento de tela pra jogar com os amigos. Seus amig
 - **@menções**: digite @ para escolher alguém (ou @todos). A pessoa recebe som, destaque e notificação.
 - **Editar e apagar mensagens**: passe o mouse na sua mensagem. O dono da sala e o administrador também podem apagar mensagens dos outros.
 - **Soundboard**: botão de nota musical nos controles de voz, com 8 efeitos que todo mundo do canal ouve.
-- **Arrastar para outro canal**: o dono da sala (ou o administrador) pode arrastar o nome de quem está na voz e soltar em outro canal, e a pessoa é movida na hora.
+- **Arrastar para outro canal**: arraste o nome de alguém e solte em outro canal. Quem está na voz é movido na hora; quem está só no chat recebe um convite para entrar.
+- **Menu da pessoa** (botão direito no nome ou no "⋯"): ajustar volume, chamar atenção, mover para outro canal, tornar/tirar moderador e remover da sala.
+- **Moderadores**: o dono (ou o administrador) pode tornar alguém moderador (escudinho ao lado do nome). Moderadores podem mover pessoas, remover e aceitar/recusar quem pede para entrar, e apagar mensagens. Ninguém remove o dono nem o administrador, e moderador não remove outro moderador.
 - **Voz** com mutar (Ctrl+M), desligar o som de todos, volume individual (clique no nome da pessoa) e destaque em quem está falando.
 - **Compartilhar tela ou jogo** em até 1080p/60fps, com o som do jogo (Chrome/Edge). Quem está só no chat também consegue assistir. Dá pra abrir em tela cheia com duplo clique.
 
