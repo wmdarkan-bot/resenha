@@ -5,7 +5,7 @@
   const socket = io({ autoConnect: false });
 
   // ---------- Estado ----------
-  let myId = null, roomName = null, myName = null, joined = false;
+  let myId = null, roomName = null, myName = null, joined = false, amAdmin = false;
   let iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
   const users = new Map();          // id -> usuário público
   const peers = new Map();          // id -> { pc, polite, makingOffer, ignoreOffer, mic: [], screen: [] }
@@ -43,6 +43,20 @@
     return a;
   }
 
+  // ---------- Tema claro/escuro (escuro é o padrão) ----------
+  function applyThemeIcon() {
+    const dark = document.documentElement.dataset.theme !== "light";
+    $("themeBtn").innerHTML = svg(dark ? "i-sun" : "i-moon");
+    $("themeBtn").title = dark ? "Mudar para o modo claro" : "Mudar para o modo escuro";
+  }
+  $("themeBtn").addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("resenha-tema", next); } catch {}
+    applyThemeIcon();
+  });
+  applyThemeIcon();
+
   // ---------- Entrada ----------
   const params = new URLSearchParams(location.search);
   $("roomInput").value = params.get("sala") || "";
@@ -71,6 +85,11 @@
     .replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
   const tokenKey = () => "resenha-acesso-" + cleanRoom(roomName);
   const getToken = () => { try { return localStorage.getItem(tokenKey()); } catch { return null; } };
+  const getAdminKey = () => {
+    const v = $("adminKey").value.trim();
+    if (v) return v;
+    try { return localStorage.getItem("resenha-admin") || ""; } catch { return ""; }
+  };
   const setToken = (t) => { try { t ? localStorage.setItem(tokenKey(), t) : localStorage.removeItem(tokenKey()); } catch {} };
 
   function showLobby(error) {
@@ -95,7 +114,14 @@
     if (!myName) return;
     // Primeira entrada ou reconexão: (re)entra na sala.
     for (const id of [...peers.keys()]) closePeer(id);
-    socket.emit("join", { room: roomName, name: myName, token: getToken() }, (res) => {
+    socket.emit("join", { room: roomName, name: myName, token: getToken(), adminKey: getAdminKey() }, (res) => {
+      if (res?.badKey) { try { localStorage.removeItem("resenha-admin"); } catch {} }
+      if (res?.admin) {
+        // Guarda a chave neste computador para não precisar digitar de novo.
+        const v = $("adminKey").value.trim();
+        if (v) { try { localStorage.setItem("resenha-admin", v); } catch {} }
+        $("adminKey").value = "";
+      }
       if (!res || res.error) {
         socket.disconnect();
         if (joined) { leaveRoomLocally(); }
@@ -103,6 +129,7 @@
         return;
       }
       if (res.waiting) { showWaiting(); return; }
+      amAdmin = !!res.admin;
       onJoined(res);
     });
   });
@@ -110,6 +137,12 @@
   socket.on("denied", (why) => {
     socket.disconnect();
     showLobby(why || "Sua entrada não foi liberada.");
+  });
+  socket.on("room-closed", () => {
+    setToken(null);
+    socket.disconnect();
+    leaveRoomLocally();
+    showLobby("A sala foi fechada pelo administrador.");
   });
   socket.on("kicked", () => {
     setToken(null);
@@ -276,6 +309,7 @@
       box.append(sec);
     }
     $("addChannel").hidden = !amHost;
+    $("closeRoomBtn").hidden = !amAdmin;
     const chat = all.filter((u) => !u.channel);
     $("chatCount").textContent = chat.length ? `— ${chat.length}` : "";
     fillList($("chatList"), chat, false);
@@ -292,6 +326,13 @@
   socket.on("channel-closed", () => {
     if (inVoice) leaveVoice();
     toast("O canal em que você estava foi apagado pelo dono.", 4000);
+  });
+  $("closeRoomBtn").addEventListener("click", () => {
+    const b = $("closeRoomBtn");
+    if (b.dataset.armed) { socket.emit("close-room"); return; }
+    b.dataset.armed = "1";
+    b.textContent = "Clique de novo para fechar a sala para todos";
+    setTimeout(() => { delete b.dataset.armed; b.textContent = "Fechar sala"; }, 4000);
   });
   $("addChannel").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -411,8 +452,29 @@
       head.append(who, time);
       const body = document.createElement("div");
       body.className = "body";
-      const urls = linkify(m.text, body);
-      li.append(head, body);
+      const urls = linkify(m.text || "", body);
+      li.append(head);
+      if (m.text) li.append(body);
+      if (typeof m.image === "string" && /^\/img\/[a-f0-9]+$/.test(m.image)) {
+        const pic = document.createElement("button");
+        pic.type = "button";
+        pic.className = "pic";
+        pic.title = "Ver imagem";
+        const img = document.createElement("img");
+        img.src = m.image;
+        img.decoding = "async";
+        img.alt = "Imagem enviada por " + m.name;
+        img.addEventListener("load", () => { if (nearBottom || m.uid === myId) list.scrollTop = list.scrollHeight; });
+        img.addEventListener("error", () => {
+          const gone = document.createElement("div");
+          gone.className = "pic-gone";
+          gone.textContent = "Imagem indisponível";
+          pic.replaceWith(gone);
+        });
+        pic.append(img);
+        pic.addEventListener("click", () => openViewer(m.image, img.alt));
+        li.append(pic);
+      }
       const wrap = document.createElement("div");
       wrap.style.gridColumn = "2";
       let n = 0;
@@ -424,7 +486,7 @@
       lastMsg = m;
     }
     list.append(li);
-    while (list.children.length > 400) list.firstElementChild.remove();
+    while (list.children.length > 200) list.firstElementChild.remove(); // página leve
     if (nearBottom || m.uid === myId) list.scrollTop = list.scrollHeight;
   }
 
@@ -451,15 +513,26 @@
     const m = t.match(/(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/);
     return m ? (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0) : 0;
   }
-  function frame(src) {
+  // O player só é carregado quando a pessoa clica: cada player aberto pesa muito na memória.
+  function frame(src, thumb) {
     const d = document.createElement("div");
     d.className = "embed";
-    const f = document.createElement("iframe");
-    f.src = src;
-    f.loading = "lazy";
-    f.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
-    f.referrerPolicy = "strict-origin-when-cross-origin";
-    d.append(f);
+    const cover = document.createElement("button");
+    cover.type = "button";
+    cover.className = "embed-cover";
+    if (thumb) cover.style.backgroundImage = `url("${thumb}")`;
+    const lab = document.createElement("span");
+    lab.innerHTML = svg("i-play");
+    lab.append("Assistir aqui");
+    cover.append(lab);
+    cover.addEventListener("click", () => {
+      const f = document.createElement("iframe");
+      f.src = src;
+      f.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
+      f.referrerPolicy = "strict-origin-when-cross-origin";
+      cover.replaceWith(f);
+    });
+    d.append(cover);
     return d;
   }
   function embedFor(raw) {
@@ -477,25 +550,25 @@
     }
     if (okId(yt)) {
       const start = parseTime(u.searchParams.get("t") || u.searchParams.get("start"));
-      return frame(`https://www.youtube-nocookie.com/embed/${yt}${start ? "?start=" + start : ""}`);
+      return frame(`https://www.youtube-nocookie.com/embed/${yt}?autoplay=1${start ? "&start=" + start : ""}`, `https://i.ytimg.com/vi/${yt}/hqdefault.jpg`);
     }
     // Twitch
     const parent = encodeURIComponent(location.hostname);
-    if (host === "clips.twitch.tv" && okId(parts[0])) return frame(`https://clips.twitch.tv/embed?clip=${parts[0]}&parent=${parent}`);
+    if (host === "clips.twitch.tv" && okId(parts[0])) return frame(`https://clips.twitch.tv/embed?clip=${parts[0]}&parent=${parent}&autoplay=true`);
     if (host === "twitch.tv") {
-      if (parts[1] === "clip" && okId(parts[2])) return frame(`https://clips.twitch.tv/embed?clip=${parts[2]}&parent=${parent}`);
-      if (parts[0] === "videos" && /^\d+$/.test(parts[1] || "")) return frame(`https://player.twitch.tv/?video=${parts[1]}&parent=${parent}&autoplay=false`);
-      if (parts.length === 1 && okId(parts[0])) return frame(`https://player.twitch.tv/?channel=${parts[0]}&parent=${parent}&autoplay=false`);
+      if (parts[1] === "clip" && okId(parts[2])) return frame(`https://clips.twitch.tv/embed?clip=${parts[2]}&parent=${parent}&autoplay=true`);
+      if (parts[0] === "videos" && /^\d+$/.test(parts[1] || "")) return frame(`https://player.twitch.tv/?video=${parts[1]}&parent=${parent}&autoplay=true`);
+      if (parts.length === 1 && okId(parts[0])) return frame(`https://player.twitch.tv/?channel=${parts[0]}&parent=${parent}&autoplay=true`);
     }
     // Vimeo e Streamable
-    if (host === "vimeo.com" && /^\d+$/.test(parts[0] || "")) return frame(`https://player.vimeo.com/video/${parts[0]}`);
-    if (host === "streamable.com" && okId(parts[0])) return frame(`https://streamable.com/e/${parts[0]}`);
+    if (host === "vimeo.com" && /^\d+$/.test(parts[0] || "")) return frame(`https://player.vimeo.com/video/${parts[0]}?autoplay=1`);
+    if (host === "streamable.com" && okId(parts[0])) return frame(`https://streamable.com/e/${parts[0]}?autoplay=1`);
     // Arquivos diretos
     const ext = (u.pathname.split(".").pop() || "").toLowerCase();
     if (["mp4", "webm", "mov", "m4v", "ogv"].includes(ext)) {
       const d = document.createElement("div"); d.className = "embed";
       const v = document.createElement("video");
-      v.src = u.href; v.controls = true; v.preload = "metadata"; v.playsInline = true;
+      v.src = u.href; v.controls = true; v.preload = "none"; v.playsInline = true;
       d.append(v); return d;
     }
     if (["png", "jpg", "jpeg", "gif", "webp"].includes(ext)) {
@@ -507,6 +580,78 @@
     }
     return null;
   }
+
+  // ---------- Imagens ----------
+  function openViewer(src, alt) {
+    const img = $("viewerImg");
+    img.src = src;
+    img.alt = alt || "";
+    $("viewerOpen").href = src;
+    $("viewer").hidden = false;
+    $("viewerClose").focus();
+  }
+  function closeViewer() { $("viewer").hidden = true; $("viewerImg").removeAttribute("src"); }
+  $("viewerClose").addEventListener("click", closeViewer);
+  $("viewer").addEventListener("click", (e) => { if (e.target.id === "viewer") closeViewer(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("viewer").hidden) closeViewer(); });
+
+  // GIF e imagens pequenas vão como estão; o resto é reduzido para no máximo 1600px.
+  async function shrink(file) {
+    if (file.type === "image/gif" || (file.size <= 700 * 1024 && ["image/jpeg", "image/png", "image/webp"].includes(file.type))) return file;
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(bmp.width * scale));
+    c.height = Math.max(1, Math.round(bmp.height * scale));
+    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close?.();
+    return await new Promise((r) => c.toBlob(r, "image/jpeg", 0.85));
+  }
+  async function sendImage(file) {
+    if (!file || !file.type.startsWith("image/")) { toast("Isso não é uma imagem."); return; }
+    if (file.size > 25 * 1024 * 1024) { toast("Imagem grande demais."); return; }
+    let blob;
+    try { blob = await shrink(file); } catch { toast("Não consegui abrir essa imagem."); return; }
+    if (!blob || blob.size > 3 * 1024 * 1024) { toast(file.type === "image/gif" ? "GIF grande demais (máx. 3 MB)." : "Imagem grande demais."); return; }
+    const caption = $("chatInput").value.trim();
+    toast("Enviando imagem…", 8000);
+    const data = await blob.arrayBuffer();
+    await new Promise((resolve) => {
+      socket.timeout(30000).emit("image", { data, type: blob.type, caption }, (err, res) => {
+        if (err) toast("Não deu para enviar a imagem. Tente de novo.", 4000);
+        else if (res?.error) toast(res.error, 4000);
+        else {
+          toast("Imagem enviada");
+          if (caption) { $("chatInput").value = ""; autosize(); }
+        }
+        resolve();
+      });
+    });
+  }
+  // Várias imagens de uma vez vão em fila.
+  let imageQueue = Promise.resolve();
+  const queueImages = (files) => {
+    for (const f of [...files].filter((f) => f.type.startsWith("image/")).slice(0, 5)) {
+      imageQueue = imageQueue.then(() => sendImage(f)).then(() => new Promise((r) => setTimeout(r, 1600)));
+    }
+  };
+  $("attachBtn").addEventListener("click", () => $("fileInput").click());
+  $("fileInput").addEventListener("change", (e) => { queueImages(e.target.files); e.target.value = ""; });
+  $("chatInput").addEventListener("paste", (e) => {
+    const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/"));
+    if (files.length) { e.preventDefault(); queueImages(files); }
+  });
+  const chatBox = $("chat");
+  chatBox.addEventListener("dragover", (e) => {
+    if ([...(e.dataTransfer?.types || [])].includes("Files")) { e.preventDefault(); chatBox.classList.add("drop"); }
+  });
+  chatBox.addEventListener("dragleave", (e) => { if (!chatBox.contains(e.relatedTarget)) chatBox.classList.remove("drop"); });
+  chatBox.addEventListener("drop", (e) => {
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    chatBox.classList.remove("drop");
+    queueImages(e.dataTransfer.files);
+  });
 
   const input = $("chatInput");
   $("chatForm").addEventListener("submit", (e) => {
@@ -837,6 +982,8 @@
     } catch {}
   }
   setInterval(() => {
+    // Economiza CPU: não analisa áudio com a aba escondida nem quando ninguém está na voz.
+    if (document.hidden || (!analysers.size && !speaking.size)) return;
     let changed = false;
     for (const [key, { an, data }] of analysers) {
       an.getByteTimeDomainData(data);

@@ -10,6 +10,8 @@ Salas de chat, voz e compartilhamento de tela pra jogar com os amigos. Seus amig
 - **Links de vídeo tocam no chat**: YouTube (inclusive Shorts e `?t=` com o tempo), Twitch (canal, VOD e clipe), Vimeo, Streamable, arquivos `.mp4`/`.webm` e imagens (`.png`, `.jpg`, `.gif`, `.webp`).
 - **Chamar atenção**: o sininho ao lado do nome de alguém faz a tela do Resenha dessa pessoa tremer e tocar um alerta. Se a aba estiver em segundo plano, o título pisca e aparece uma notificação do sistema. O sininho ao lado do "enviar" chama todo mundo. Dá pra chamar de novo a cada 8 segundos.
 - **Canais de voz por jogo**: Geral, Counter-Strike 2 e League of Legends. É só clicar para entrar ou trocar de canal. Cada canal só ouve e só vê a tela de quem está nele. O dono da sala pode criar canais novos e apagar os que não usa.
+- **Imagens no chat**: botão de anexar, Ctrl+V ou arrastar para a conversa. Clicando, a imagem abre grande. JPG, PNG, GIF e WEBP de até 3 MB (fotos grandes são reduzidas automaticamente). As imagens ficam só na memória do servidor e somem quando a sala fecha.
+- **Leve e escura**: modo escuro por padrão (botão de sol/lua para o modo claro), sem fontes externas, vídeos do chat só carregam quando você clica e a página guarda só as últimas 200 mensagens.
 - **Voz** com mutar (Ctrl+M), desligar o som de todos, volume individual (clique no nome da pessoa) e destaque em quem está falando.
 - **Compartilhar tela ou jogo** em até 1080p/60fps, com o som do jogo (Chrome/Edge). Quem está só no chat também consegue assistir. Dá pra abrir em tela cheia com duplo clique.
 
@@ -49,6 +51,17 @@ No **Render** (https://render.com):
 O plano grátis "dorme" depois de uns 15 minutos sem uso. O primeiro acesso depois disso demora uns 50 segundos pra acordar, e depois fica normal.
 
 O Railway e o Fly.io também funcionam do mesmo jeito.
+
+## Só o administrador cria salas
+
+No Render, em **Environment**, crie a variável `ADMIN_KEY` com uma senha que só você sabe e salve (o Render publica de novo sozinho).
+
+- Para abrir uma sala, clique em **"Sou o administrador"** na tela de entrada e digite essa chave. Ela fica guardada no seu navegador depois da primeira vez.
+- Quem não tem a chave só consegue entrar em salas que você já abriu, e ainda precisa ser aceito pelo dono.
+- Se você entrar com a chave numa sala que já está aberta, entra direto e assume a coroa.
+- A sala que você abre **fica aberta mesmo vazia**, até você clicar em **Fechar sala** (só aparece para o administrador). Quem você já aceitou entra direto; quem é novo só consegue pedir para entrar quando alguém da sala está online.
+- Atenção: no plano grátis do Render, se ninguém acessar o site por 15 minutos o servidor dorme e esquece as salas. Para evitar, use um serviço gratuito como o UptimeRobot acessando `https://SEU-APP.onrender.com/healthz` a cada 10 minutos, ou o plano pago do Render.
+- Sem a variável `ADMIN_KEY`, qualquer pessoa pode criar salas.
 
 ## Se algum amigo não conseguir ouvir ou ver a tela
 

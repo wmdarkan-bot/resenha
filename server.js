@@ -17,7 +17,46 @@ const DEFAULT_CHANNELS = [
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { maxHttpBufferSize: 1e5 });
+const io = new Server(server, { maxHttpBufferSize: 4e6 });
+
+// Só quem tem a chave de administrador (variável ADMIN_KEY no Render) cria salas.
+const ADMIN_KEY = process.env.ADMIN_KEY || "";
+if (!ADMIN_KEY) console.warn("ADMIN_KEY não configurada: qualquer pessoa pode criar salas.");
+const sha = (s) => crypto.createHash("sha256").update(String(s)).digest();
+const keyFailures = new Map(); // ip -> { n, t }
+function checkAdmin(key, ip) {
+  if (!ADMIN_KEY || !key) return false;
+  const f = keyFailures.get(ip);
+  const recent = f && Date.now() - f.t < 15 * 60e3;
+  if (recent && f.n >= 10) return "blocked";
+  if (crypto.timingSafeEqual(sha(key), sha(ADMIN_KEY))) { keyFailures.delete(ip); return true; }
+  keyFailures.set(ip, { n: (recent ? f.n : 0) + 1, t: Date.now() });
+  return "wrong";
+}
+
+// Imagens do chat: ficam só na memória e somem quando a sala fecha.
+const IMAGE_TYPES = {
+  "image/jpeg": [0xff, 0xd8], "image/png": [0x89, 0x50, 0x4e, 0x47],
+  "image/gif": [0x47, 0x49, 0x46], "image/webp": [0x52, 0x49, 0x46, 0x46],
+};
+const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES = 150 * 1024 * 1024;
+const images = new Map(); // id -> { buf, type }
+let imageBytes = 0;
+function dropImage(id) {
+  const im = images.get(id);
+  if (im) { imageBytes -= im.buf.length; images.delete(id); }
+}
+app.get("/healthz", (req, res) => res.type("text/plain").send("ok"));
+app.get("/img/:id", (req, res) => {
+  const im = images.get(req.params.id);
+  if (!im) return res.status(404).type("text/plain").send("Imagem não encontrada (a sala foi fechada).");
+  res.set({
+    "Content-Type": im.type, "Cache-Control": "private, max-age=86400",
+    "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'",
+  });
+  res.send(im.buf);
+});
 
 for (const f of ["index.html", "style.css", "app.js"]) {
   app.get(f === "index.html" ? "/" : "/" + f, (req, res) => res.sendFile(path.join(__dirname, f)));
@@ -79,7 +118,7 @@ function sendKnocks(roomName) {
 }
 
 // Coloca um socket para dentro da sala e devolve os dados iniciais.
-function admit(socket, roomName, name, token) {
+function admit(socket, roomName, name, token, makeHost) {
   const room = rooms.get(roomName);
   const used = new Set([...room.users.values()].map((u) => u.color));
   const color = COLORS.find((c) => !used.has(c)) || COLORS[room.users.size % COLORS.length];
@@ -88,7 +127,7 @@ function admit(socket, roomName, name, token) {
     channel: null, inVoice: false, muted: false, deafened: false, sharing: false,
     micStreamId: null, screenStreamId: null,
   };
-  if (!room.hostId) room.hostId = socket.id;
+  if (!room.hostId || makeHost) room.hostId = socket.id;
   if (!token || !room.tokens.has(token)) token = crypto.randomBytes(16).toString("hex");
   room.tokens.set(token, name);
   socket.data.room = roomName;
@@ -109,23 +148,45 @@ io.on("connection", (socket) => {
   const currentRoom = () => (socket.data.room ? rooms.get(socket.data.room) : null);
   const isHost = () => currentRoom()?.hostId === socket.id;
 
-  socket.on("join", ({ room, name, token } = {}, ack) => {
+  socket.on("join", ({ room, name, token, adminKey } = {}, ack) => {
     if (typeof ack !== "function" || socket.data.room || socket.data.waiting) return;
     const r = cleanRoom(room);
     const n = cleanName(name);
     if (!r || !n) return ack({ error: "Informe seu apelido e o nome da sala." });
+    const ip = String(socket.handshake.headers["x-forwarded-for"] || socket.handshake.address).split(",")[0].trim();
+    const admin = checkAdmin(adminKey, ip);
+    if (admin === "blocked") return ack({ error: "Muitas tentativas com a chave errada. Espere 15 minutos.", badKey: true });
+    if (admin === "wrong") return ack({ error: "Chave de administrador incorreta.", badKey: true });
 
     let roomObj = rooms.get(r);
     if (!roomObj) {
+      if (ADMIN_KEY && admin !== true) {
+        return ack({ error: "Essa sala ainda não está aberta. Só o administrador pode criar salas: tente de novo quando ele estiver online." });
+      }
       // Sala nova: quem cria vira o dono.
       roomObj = {
-        users: new Map(), history: [], hostId: null, pending: new Map(), tokens: new Map(),
+        users: new Map(), history: [], hostId: null, pending: new Map(), tokens: new Map(), images: [],
         channels: DEFAULT_CHANNELS.map((c) => ({ ...c })),
+        persistent: !!ADMIN_KEY, // sala do administrador fica aberta até ele fechar
       };
       rooms.set(r, roomObj);
-      return ack(admit(socket, r, n, null));
+      socket.data.isAdmin = admin === true;
+      return ack({ ...admit(socket, r, n, null), admin: admin === true });
     }
     if (roomObj.users.size >= MAX_USERS) return ack({ error: `A sala está cheia (máx. ${MAX_USERS}).` });
+
+    // O administrador entra direto e assume a coroa.
+    if (admin === true) {
+      socket.data.isAdmin = true;
+      const out = admit(socket, r, n, token ? String(token) : null, true);
+      sys(r, `${n} (administrador) assumiu a sala`);
+      return ack({ ...out, admin: true });
+    }
+
+    // Sala aberta mas vazia: só entra quem já foi aceito antes.
+    if (!roomObj.users.size && !(token && roomObj.tokens.has(String(token)))) {
+      return ack({ error: "Ninguém está na sala agora. Tente de novo quando o dono estiver online." });
+    }
 
     // Já foi aceito antes (reconexão ou recarregou a página): entra direto.
     if (token && roomObj.tokens.has(String(token))) return ack(admit(socket, r, n, String(token)));
@@ -186,6 +247,30 @@ io.on("connection", (socket) => {
     pushMessage(socket.data.room, { id: newId(), uid: user.id, name: user.name, color: user.color, text: t, ts: Date.now() });
   });
 
+  // Imagem no chat (o navegador já reduz o tamanho antes de enviar).
+  socket.on("image", ({ data, type, caption } = {}, ack) => {
+    const done = typeof ack === "function" ? ack : () => {};
+    const room = currentRoom();
+    const user = room?.users.get(socket.id);
+    if (!user) return done({ error: "Você não está na sala." });
+    const now = Date.now();
+    if (now - (socket.data.lastImage || 0) < 1500) return done({ error: "Calma, uma imagem de cada vez." });
+    const magic = IMAGE_TYPES[type];
+    const buf = Buffer.isBuffer(data) ? data : (data instanceof ArrayBuffer ? Buffer.from(data) : null);
+    if (!magic || !buf || !buf.length) return done({ error: "Formato não suportado. Use JPG, PNG, GIF ou WEBP." });
+    if (buf.length > MAX_IMAGE_BYTES) return done({ error: "Imagem grande demais (máx. 3 MB)." });
+    if (!magic.every((b, i) => buf[i] === b)) return done({ error: "Esse arquivo não parece ser uma imagem." });
+    socket.data.lastImage = now;
+    const id = crypto.randomBytes(12).toString("hex");
+    images.set(id, { buf, type });
+    imageBytes += buf.length;
+    room.images.push(id);
+    while (imageBytes > MAX_TOTAL_IMAGE_BYTES && images.size) dropImage(images.keys().next().value);
+    const t = String(caption || "").trim().slice(0, MAX_MSG_LEN);
+    pushMessage(socket.data.room, { id: newId(), uid: user.id, name: user.name, color: user.color, text: t, image: "/img/" + id, ts: now });
+    done({ ok: true });
+  });
+
   socket.on("typing", () => {
     const user = currentRoom()?.users.get(socket.id);
     if (user) socket.to(socket.data.room).emit("typing", { id: user.id, name: user.name });
@@ -209,6 +294,27 @@ io.on("connection", (socket) => {
       socket.data.lastNudge = now;
       socket.to(r).emit("nudge", { ...payload, all: true });
       sys(r, `${user.name} chamou a atenção de todo mundo`);
+    }
+  });
+
+  // Só o administrador fecha a sala de vez.
+  socket.on("close-room", () => {
+    if (!socket.data.isAdmin) return;
+    const r = socket.data.room;
+    const room = rooms.get(r);
+    if (!room) return;
+    rooms.delete(r);
+    for (const id of room.images) dropImage(id);
+    for (const id of room.pending.keys()) {
+      const s = io.sockets.sockets.get(id);
+      if (s) { s.data.waiting = null; s.emit("denied", "A sala foi fechada pelo administrador."); }
+    }
+    for (const id of room.users.keys()) {
+      const s = io.sockets.sockets.get(id);
+      if (!s) continue;
+      s.data.room = null;
+      s.emit("room-closed");
+      s.disconnect(true);
     }
   });
 
@@ -284,12 +390,20 @@ io.on("connection", (socket) => {
     room.users.delete(socket.id);
     io.to(r).emit("peer-left", socket.id);
     if (room.users.size === 0) {
-      // Sala vazia: fecha a sala, avisa quem estava esperando e descarta o histórico.
+      // Sala vazia: avisa quem estava esperando na porta.
       for (const id of room.pending.keys()) {
         const s = io.sockets.sockets.get(id);
-        if (s) { s.data.waiting = null; s.emit("denied", "A sala foi fechada."); }
+        if (s) { s.data.waiting = null; s.emit("denied", room.persistent ? "Ninguém está na sala agora. Tente de novo mais tarde." : "A sala foi fechada."); }
       }
-      rooms.delete(r);
+      room.pending.clear();
+      if (room.persistent) {
+        // Sala do administrador continua aberta (com histórico) até ele fechar.
+        room.hostId = null;
+        sys(r, `${user.name} saiu da sala`);
+      } else {
+        for (const id of room.images) dropImage(id);
+        rooms.delete(r);
+      }
       return;
     }
     if (room.hostId === socket.id) {

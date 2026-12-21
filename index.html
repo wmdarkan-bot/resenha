@@ -5,9 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Resenha</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%228%22 fill=%22%237cf2b0%22/%3E%3Cpath d=%22M9 10h14v9H15l-4 4v-4H9z%22 fill=%22%230d2a1c%22/%3E%3C/svg%3E">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<script>try { document.documentElement.dataset.theme = localStorage.getItem("resenha-tema") || "dark"; } catch (e) { document.documentElement.dataset.theme = "dark"; }</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -26,6 +24,10 @@
   <symbol id="i-send" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 12l16-8-6 16-2-7z"/></symbol>
   <symbol id="i-crown" viewBox="0 0 24 24"><path fill="currentColor" d="M3 7l4.5 4L12 4l4.5 7L21 7l-2 12H5z"/></symbol>
   <symbol id="i-bell" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4zM10 21h4"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15 9.5a1.5 1.5 0 1 0 0-.01"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M8 5v14l11-7z"/></symbol>
   <symbol id="i-menu" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/></symbol>
 </svg>
 
@@ -39,8 +41,14 @@
       <input id="nameInput" maxlength="24" autocomplete="nickname" required placeholder="Ex.: Lucas">
       <label for="roomInput">Sala</label>
       <input id="roomInput" maxlength="40" required placeholder="Ex.: noite-de-cs">
+      <details id="adminBox" class="admin">
+        <summary>Sou o administrador (criar sala)</summary>
+        <label for="adminKey">Chave de administrador</label>
+        <input id="adminKey" type="password" autocomplete="current-password" placeholder="Só você sabe">
+        <span class="small">Fica guardada neste computador depois da primeira vez.</span>
+      </details>
       <button type="submit" class="primary">Entrar na sala</button>
-      <p class="muted small">Quem cria a sala é o dono e decide quem pode entrar.</p>
+      <p class="muted small">Só o administrador abre salas. Os amigos entram pelo link e esperam ser aceitos.</p>
     </div>
     <div id="waitBox" class="wait" hidden>
       <div class="pulse"></div>
@@ -72,6 +80,7 @@
       </form>
       <h3>Só no chat <span id="chatCount" class="count"></span></h3>
       <ul id="chatList" class="members"></ul>
+      <button type="button" id="closeRoomBtn" class="close-room" hidden>Fechar sala</button>
     </section>
 
     <footer id="voicePanel">
@@ -85,7 +94,7 @@
         <button id="shareBtn" class="ctl" title="Compartilhar tela/jogo"><svg><use href="#i-screen"/></svg></button>
         <button id="leaveVoiceBtn" class="ctl danger" title="Sair da voz"><svg><use href="#i-phone"/></svg></button>
       </div>
-      <div class="me-row"><span id="meDot" class="avatar"></span><span id="meName"></span></div>
+      <div class="me-row"><span id="meDot" class="avatar"></span><span id="meName"></span><button type="button" id="themeBtn" class="ghost icon-only theme-btn" aria-label="Alternar modo claro ou escuro"><svg><use href="#i-sun"/></svg></button></div>
     </footer>
   </aside>
 
@@ -99,7 +108,9 @@
       <ol id="messages" aria-live="polite"></ol>
       <div id="typing" class="typing"></div>
       <form id="chatForm">
-        <textarea id="chatInput" rows="1" maxlength="2000" placeholder="Mande uma mensagem ou cole um link de vídeo"></textarea>
+        <textarea id="chatInput" rows="1" maxlength="2000" placeholder="Mande uma mensagem, um link de vídeo ou cole uma imagem"></textarea>
+        <input type="file" id="fileInput" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+        <button type="button" id="attachBtn" class="icon-only" title="Enviar imagem" aria-label="Enviar imagem"><svg><use href="#i-image"/></svg></button>
         <button type="button" id="nudgeAllBtn" class="icon-only" title="Chamar a atenção de todos" aria-label="Chamar a atenção de todos"><svg><use href="#i-bell"/></svg></button>
         <button class="primary icon-only" title="Enviar"><svg><use href="#i-send"/></svg></button>
       </form>
@@ -108,6 +119,13 @@
 </div>
 
 <div id="knocks" aria-live="assertive"></div>
+<div id="viewer" class="viewer" role="dialog" aria-label="Imagem ampliada" hidden>
+  <img id="viewerImg" alt="">
+  <div class="viewer-bar">
+    <a id="viewerOpen" target="_blank" rel="noopener">Abrir original</a>
+    <button type="button" id="viewerClose">Fechar</button>
+  </div>
+</div>
 <div id="toast" role="status"></div>
 <div id="audioSink" hidden></div>
 
